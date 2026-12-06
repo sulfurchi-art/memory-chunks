@@ -1,7 +1,7 @@
 """MemoryService: Hot Attention context, alternating DM history, Identity roster, recall tool, and gated Global KB."""
 from __future__ import annotations
 
-import asyncio, re
+import asyncio, re, uuid
 from typing import Any, Sequence
 
 from .compat import LLMMessage, LLMRequest, MemoryCfg, ToolCall, ToolSpec, TurnContext, V2Config
@@ -29,7 +29,7 @@ _KB_PROBE_RE = re.compile(
     r"|(?:kb:\d+|global_knowledge_blocks|read_knowledge_blocks)", re.I,
 )
 _CRASH_FALLBACK_TEXT_RE = re.compile(
-    r"抱歉[，,]?\s*刚才处理消息时出了点问题|刚才(?:连接|请求|调用)(?:超时|失败|异常)|请稍后再试|\[(?:错误兜底|系统兜底)\]|HTTP\s*(?:429|50[0234])", re.I,
+    r"^(?:抱歉[，,]?\s*刚才处理消息时出了点问题|刚才(?:连接|请求|调用)(?:超时|失败|异常)|系统繁忙[，,]?\s*请稍后再试)|\[(?:错误兜底|系统兜底)\]", re.I,
 )
 _PURE_STICKER_RE = re.compile(
     r"^(?:[\s\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]|\[(?:动画表情|QQ表情|表情包?|sticker|emoji|face)[^\]]*\]|\[CQ:face,[^\]]*\])+$", re.I,
@@ -164,6 +164,7 @@ class MemoryService:
             base = hit[1]
         else:
             by_cid: dict[str, tuple[str, list[str], list[str], str]] = {}
+            db_ok = False
             try:
                 sql = ("SELECT m.uid,m.name,COUNT(*) cnt FROM messages m LEFT JOIN message_roles r ON r.message_id=m.id WHERE m.chat NOT LIKE 'selfverify_%' AND m.chat NOT LIKE '%_selfverify_%' AND TRIM(m.uid)!='' AND m.uid NOT LIKE 'bot:%' AND COALESCE(r.role,'user')!='assistant' GROUP BY m.uid,m.name ORDER BY cnt DESC LIMIT 120" if cross else "SELECT m.uid,m.name,COUNT(*) cnt FROM messages m LEFT JOIN message_roles r ON r.message_id=m.id WHERE m.chat=? AND TRIM(m.uid)!='' AND m.uid NOT LIKE 'bot:%' AND COALESCE(r.role,'user')!='assistant' GROUP BY m.uid,m.name ORDER BY cnt DESC LIMIT 120")
                 with self.store.db(write=False) as db:
@@ -182,9 +183,14 @@ class MemoryService:
                         ma = [s for a in (getattr(p, "manual_aliases", ()) if p else ()) if (s := str(a).strip()) and s != dn]
                         ob = [s for a in (*(getattr(p, "observed_names", ()) if p else ()), *([nm] if nm else [])) if (s := str(a).strip()) and s != dn and s not in ma]
                         by_cid[cid] = (dn, list(dict.fromkeys(ma)), list(dict.fromkeys(ob)), qq)
-            except Exception: pass
+                db_ok = True
+            except Exception:
+                pass
             base = sorted(((cid, *vals) for cid, vals in list(by_cid.items())[:48]), key=lambda x: x[0])
-            self._roster_cache[room_id] = (ckey, base)
+            if db_ok:
+                if len(self._roster_cache) >= 64:
+                    self._roster_cache.pop(next(iter(self._roster_cache)))
+                self._roster_cache[room_id] = (ckey, base)
         if not active_uids and (self.room_index is None or not hasattr(self.room_index, "lines")): return base
         seen = {x[0] for x in base}; extra: list[tuple[str, str, list[str], list[str], str]] = []
         uids = [*(str(u).strip() for u in active_uids if str(u).strip()), *(str(ln.uid).strip() for ln in (self.room_index.lines(room_id) if self.room_index and hasattr(self.room_index, "lines") else ()) if getattr(ln, "role", "user") != "assistant" and str(getattr(ln, "uid", "") or "").strip())]
@@ -251,10 +257,11 @@ class MemoryService:
         return (st.provider_id, str(st.thinking_tier or (pcfg.thinking_tier if pcfg else "") or "medium").strip())
 
     def prefetch_version_key(self, chat: str) -> tuple[int, ...]:
-        """Stable version key: cross-chat ignores unrelated group max_id ticks (Fix M-P1-7)."""
+        """Stable version key including content_rev so recalls/backfills invalidate caches reliably."""
+        crev = self.store.content_rev()
         if self.can_cross_chat(chat):
-            total_rev, chat_cnt, _, _ = self.store.all_chats_version(chat); return (total_rev, chat_cnt)
-        rev, _, zcnt = self.store.snapshot_version(chat); return (rev, zcnt)
+            total_rev, chat_cnt, _, _ = self.store.all_chats_version(chat); return (total_rev, crev, chat_cnt)
+        rev, _, zcnt = self.store.snapshot_version(chat); return (rev, crev, zcnt)
 
     def recall_tool_spec(self, chat: str) -> ToolSpec:
         """Dynamic tool spec: allows cross-chat on allowlist, ZERO real member names (Fix M-P1-5)."""
@@ -264,7 +271,7 @@ class MemoryService:
     def retrieve_knowledge_blocks(self, query: str, *, is_admin: bool = False, orig_query: str = "", force: bool = False) -> list[dict[str, Any]]:
         """Gated Global KB retrieval — high self/capability recall + 0% false positives on casual chat."""
         src = str(orig_query or query or "")
-        if not self.mcfg.kb_enabled or (not is_admin and is_explicit_kb_probe(src)) or (not force and not _KB_QUERY_RE.search(src)) or not (blocks := self.store.load_knowledge_blocks()):
+        if not self.mcfg.kb_enabled or int(self.mcfg.kb_max_blocks) <= 0 or (not is_admin and is_explicit_kb_probe(src)) or (not force and not _KB_QUERY_RE.search(src)) or not (blocks := self.store.load_knowledge_blocks()):
             return []
         tvars, q_low, q_toks, scored = build_kb_template_vars(self.config), str(query or "").lower(), _kb_tokens(query), []
         for pat, extras in _KB_INTENT_EXPANSIONS:
@@ -450,7 +457,10 @@ class MemoryService:
         if not tq and not oq: return "请提供要核验的具体问题或实体。"
         eff_q, hint = (oq, tq[:120]) if (tq and oq and tq in oq and len(tq) < len(oq)) else (tq or oq, tq[:120])
         res = await self.query_memory(chat, eff_q, asker_uid=asker_uid, asker_name=asker_name, search_hint=hint, exclude_ids=exclude_ids, refresh=refresh, session=session, llm_call=llm_call)
-        return render_recall(res) or res.answer or "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
+        # Fix H2: NEVER forward unverified res.answer when found=False!
+        if not res.found:
+            return "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
+        return render_recall(res) or "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
 
     async def prepare(self, ctx: TurnContext) -> None:
         if not self.mcfg.enabled: return
@@ -480,7 +490,8 @@ class MemoryService:
         if ctx.message.plain_text:
             await asyncio.to_thread(self.store.record, chat, ctx.message.id, ctx.sender.qq_uid or ctx.sender.id, ctx.sender.name or ctx.sender.id, ctx.message.plain_text, role="user", created=ctx.message.timestamp or None, chat_name=ctx.room.name, source_channel=ctx.message.platform or "legacy", alt_external_id=str(ctx.message.extra.get("napcat_external_id") or ""))
         if ctx.status == "completed" and ctx.final_text.strip() and not _CRASH_FALLBACK_TEXT_RE.search(ctx.final_text):
-            await asyncio.to_thread(self.store.record, chat, f"assistant:{ctx.message.id}", "bot:assistant", (self.config.bot_name if self.config else "Assistant"), ctx.final_text.strip(), role="assistant", chat_name=ctx.room.name)
+            a_ext = f"assistant:{ctx.message.id}" if str(ctx.message.id or "").strip() else f"assistant:auto:{uuid.uuid4().hex[:12]}"
+            await asyncio.to_thread(self.store.record, chat, a_ext, "bot:assistant", (self.config.bot_name if self.config else "Assistant"), ctx.final_text.strip(), role="assistant", chat_name=ctx.room.name)
 
     def stats(self) -> dict[str, Any]:
         counts: dict[str, int] = {}

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memory-chunks"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency Dual-Attention chat memory engine with lossless MemPack compression, L0 solid disk cache, and verbatim evidence verification."
 readme = "README.md"
 license = { text = "Apache-2.0" }

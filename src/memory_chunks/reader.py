@@ -94,6 +94,17 @@ def render_recall(result: RecallResult) -> str:
         lines.append("【核验证据】" + "; ".join(evs))
     return "\n".join(lines)
 
+_FILLER_QUOTE_RE = re.compile(r"^(?:好的|好呀|好吧|收到|嗯+|哦+|哈哈+|呵呵+|可以|是的|对的|行吧|没问题|ok|yes|no|好的好的)$", re.I)
+
+
+def _as_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes")
+    return bool(val)
+
+
 def _norm(s: str) -> str: return _INVISIBLE_RE.sub("", str(s or "")).strip()
 
 def _quote_in_text(quote: str, raw_text: str, media_summary: str = "") -> bool:
@@ -106,7 +117,8 @@ def _quote_in_text(quote: str, raw_text: str, media_summary: str = "") -> bool:
         return True
     if media_summary:
         norm_ms = _norm(media_summary)
-        if quote in norm_ms or quote in f"[图摘: {norm_ms}]":
+        # Fix H1: ONLY match inside the actual media_summary text, NEVER against "[图摘: ...]" wrapper!
+        if norm_ms and quote in norm_ms:
             return True
     return False
 
@@ -117,6 +129,8 @@ def _validate_evidence(evidence: Any, visible: dict[int, dict[str, Any]], entrie
         if not isinstance(item, dict): return [], hints, "evidence 元素必须为对象"
         ref, quote = str(item.get("ref") or "").strip(), _norm(item.get("quote") or "")
         if len(quote) < 2: return [], hints, f"引用 {ref or '?'} 的 quote 长度必须 >= 2"
+        if len(quote) <= 4 and _FILLER_QUOTE_RE.match(quote):
+            return [], hints, f"引用 {ref or '?'} 的 quote 「{quote}」仅为无信息口头禅，请引用包含实质事实的原句片段"
         if (mm := _REF_MSG_RE.match(ref)):
             mid = int(mm[1])
             if mid in exclude_ids: return [], hints, f"禁止引用当前提问消息 {ref}"  # Fix M-P2-13
@@ -364,7 +378,7 @@ class DualAttentionReader:
                 step = self.max_rounds; continue
             if decision == "answer":
                 ans = str(obj.get("answer") or "").strip()
-                if not obj.get("found"):
+                if not _as_bool(obj.get("found")):
                     return done(False, ans, [], False)
                 if not ans:  # Fix M-P2-13: reject found=True with empty answer
                     rejected = {"error": "found=true 时 answer 不能为空", "citation_hints": []}

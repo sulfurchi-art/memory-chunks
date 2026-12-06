@@ -10,6 +10,7 @@ import uuid
 from typing import Any, Iterable, Sequence
 
 from .adapter import DualAttentionMemoryBackend, _norm_room_id
+from .identity import is_qq_number
 from .index import get_or_load_index
 from .providers import OpenAICompatProvider
 from .reader import LLMCallFn
@@ -59,6 +60,7 @@ class MemoryChunks:
                 base_url=base_url,
                 model=model,
                 extra_headers=extra_headers,
+                default_reasoning_effort=reasoning_effort,
             )
             llm_call = self.provider
 
@@ -109,7 +111,7 @@ class MemoryChunks:
         msg_type: str = "text",
         sender_card: str = "",
         mentions: list[Any] | None = None,
-    ) -> int:
+    ) -> int | None:
         """Record a single message and return its internal integer `m:ID`."""
         norm_chat = _norm_room_id(chat_id)
         ext_id = str(message_id or f"msg_{uuid.uuid4().hex[:12]}")
@@ -191,19 +193,26 @@ class MemoryChunks:
         self,
         canonical_uid: str,
         *,
-        display_name: str = "",
-        aliases: Sequence[str] = (),
+        display_name: str | None = None,
+        aliases: Sequence[str] | None = None,
         external_ids: Sequence[tuple[str, str]] = (),
     ) -> None:
-        """Register aliases or link external platform IDs `(platform, external_uid)` to a canonical UID."""
-        self.backend.identity_store.upsert_identity(
-            canonical_uid,
-            qq=canonical_uid if canonical_uid.isdigit() else "",
-            display_name=display_name,
-            aliases=list(aliases),
-        )
+        """Register aliases or link external platform IDs `(platform, external_uid)` to a canonical UID.
+
+        Parameters left as `None` preserve existing stored values (Fix H7).
+        """
+        cid = str(canonical_uid or "").strip()
+        if not cid:
+            raise ValueError("canonical_uid is required")
+        if display_name is not None or aliases is not None or not external_ids:
+            self.backend.identity_store.upsert_identity(
+                cid,
+                qq=cid if is_qq_number(cid) else None,
+                display_name=display_name,
+                aliases=list(aliases) if aliases is not None else None,
+            )
         for platform, ext_uid in external_ids:
-            self.backend.identity_store.link_external(canonical_uid, platform, ext_uid)
+            self.backend.identity_store.link_external(cid, platform, ext_uid)
 
     def search(
         self,

@@ -85,7 +85,7 @@ def test_l0_rejects_corrupted_tampered_and_bomb_sidecars(tmp_path: Path) -> None
     sp = _sidecar_path(str(db.resolve()))
     assert sp is not None and sp.is_file()
 
-    # 1. Bit-flipped SHA-256 / payload must be rejected before marshal.loads and rebuilt cleanly
+    # 1. Bit-flipped HMAC-SHA256 / payload must be rejected before JSON decode and rebuilt cleanly
     orig = bytearray(sp.read_bytes())
     orig[-1] ^= 0xFF
     sp.write_bytes(bytes(orig))
@@ -94,7 +94,7 @@ def test_l0_rejects_corrupted_tampered_and_bomb_sidecars(tmp_path: Path) -> None
         assert any(h["id"] == m_key for h in mem.search(room, "STM32H743"))
 
     # 2. Decompression bomb (small zlib expanding >128MB) must be rejected fast without OOM
-    bomb = b"MC46L" + (b"\x00" * 32) + zlib.compress(b"\x00" * (140 * 1024 * 1024), level=9)
+    bomb = b"MC4HL" + (b"\x00" * 32) + zlib.compress(b"\x00" * (140 * 1024 * 1024), level=9)
     sp.write_bytes(bomb)
     clear_index_caches(); _DISK_CACHE_MEM.clear()
     t_b0 = time.perf_counter()

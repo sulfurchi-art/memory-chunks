@@ -29,11 +29,19 @@ class ProviderUsage:
     reasoning_tokens: int = 0
 
 
+_EFFORT_ERR_RE = __import__("re").compile(
+    r"reasoning_effort|thinking|unrecognized|unknown\s+parameter|extra_forbidden|unsupported.*(?:param|field|reasoning|thinking)",
+    __import__("re").I,
+)
+_OPENAI_REASONING_MODEL_RE = __import__("re").compile(r"^(?:o[134](?:-|$)|gpt-5(?:-|$))", __import__("re").I)
+
+
 class OpenAICompatProvider:
     """Async callable compatible with `DualAttentionReader`'s `LLMCallFn` protocol.
 
     Supports Smart Gate's per-round `reasoning_effort` (`"none"` / `"low"` / `"medium"` / `"high"`)
-    and automatically falls back if the target endpoint does not accept `reasoning_effort`.
+    and pairs API keys strictly with their matching provider endpoint (never sending an OpenAI key
+    to DeepSeek or vice versa).
     """
 
     def __init__(
@@ -48,23 +56,55 @@ class OpenAICompatProvider:
         max_retries: int = 2,
         extra_headers: dict[str, str] | None = None,
         send_reasoning_effort: bool = True,
+        default_reasoning_effort: str | None = None,
     ) -> None:
-        self.api_key = (
-            api_key
-            if api_key is not None
-            else (
-                os.environ.get("MEMORY_CHUNKS_API_KEY")
-                or os.environ.get("DEEPSEEK_API_KEY")
-                or os.environ.get("OPENAI_API_KEY")
-                or ""
-            )
-        ).strip()
-        raw_url = (
+        explicit_url = (
             base_url
             or os.environ.get("MEMORY_CHUNKS_BASE_URL")
             or os.environ.get("OPENAI_BASE_URL")
-            or "https://api.deepseek.com/v1"
-        ).strip().rstrip("/")
+            or ""
+        ).strip()
+        env_mc_key = (os.environ.get("MEMORY_CHUNKS_API_KEY") or "").strip()
+        env_ds_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+        env_oai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+
+        # Fix H3: strictly pair provider endpoint and API key (NEVER send OPENAI_API_KEY to DeepSeek!)
+        if explicit_url:
+            raw_url = explicit_url.rstrip("/")
+            if api_key is not None:
+                resolved_key = api_key.strip()
+            elif env_mc_key:
+                resolved_key = env_mc_key
+            elif "deepseek" in raw_url.lower():
+                resolved_key = env_ds_key
+            elif "openai.com" in raw_url.lower():
+                resolved_key = env_oai_key
+            else:
+                resolved_key = env_oai_key or env_ds_key
+            default_model = "gpt-4o-mini" if "openai.com" in raw_url.lower() else "deepseek-chat"
+        elif api_key is not None:
+            resolved_key = api_key.strip()
+            m_low = str(model or os.environ.get("MEMORY_CHUNKS_MODEL") or "").lower()
+            if any(k in m_low for k in ("gpt-", "o1", "o3", "o4")):
+                raw_url = "https://api.openai.com/v1"
+                default_model = "gpt-4o-mini"
+            else:
+                raw_url = "https://api.deepseek.com/v1"
+                default_model = "deepseek-chat"
+        elif env_mc_key or env_ds_key:
+            resolved_key = env_mc_key or env_ds_key
+            raw_url = "https://api.deepseek.com/v1"
+            default_model = "deepseek-chat"
+        elif env_oai_key:
+            resolved_key = env_oai_key
+            raw_url = "https://api.openai.com/v1"
+            default_model = "gpt-4o-mini"
+        else:
+            resolved_key = ""
+            raw_url = "https://api.deepseek.com/v1"
+            default_model = "deepseek-chat"
+
+        self.api_key = resolved_key
         parsed = urlparse(raw_url)
         if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
             raise ValueError(
@@ -79,7 +119,7 @@ class OpenAICompatProvider:
         self.model = (
             model
             or os.environ.get("MEMORY_CHUNKS_MODEL")
-            or "deepseek-chat"
+            or default_model
         ).strip()
         self.timeout = float(timeout)
         self.max_tokens = max(128, int(max_tokens))
@@ -87,6 +127,7 @@ class OpenAICompatProvider:
         self.max_retries = max(0, min(5, int(max_retries)))
         self.extra_headers = dict(extra_headers or {})
         self._send_effort = bool(send_reasoning_effort)
+        self.default_reasoning_effort = (str(default_reasoning_effort).strip().lower() if default_reasoning_effort else None)
         self.usage = ProviderUsage()
         self.last_response: dict[str, Any] = {}
 
@@ -101,15 +142,19 @@ class OpenAICompatProvider:
         reasoning_effort: str | None,
         include_effort: bool,
     ) -> dict[str, Any]:
+        is_oai_reasoning = bool(_OPENAI_REASONING_MODEL_RE.match(self.model.split("/")[-1]))
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
         }
+        if is_oai_reasoning:
+            payload["max_completion_tokens"] = self.max_tokens
+        else:
+            payload["temperature"] = self.temperature
+            payload["max_tokens"] = self.max_tokens
         if include_effort and reasoning_effort:
             eff = str(reasoning_effort).strip().lower()
             is_deepseek = "deepseek" in self.model.lower() or "deepseek" in self.endpoint.lower()
@@ -126,7 +171,7 @@ class OpenAICompatProvider:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "memory-chunks/0.1.0",
+            "User-Agent": "memory-chunks/0.1.1",
             **self.extra_headers,
         }
         if self.api_key:
@@ -159,8 +204,13 @@ class OpenAICompatProvider:
                 data = self._post_json(payload)
                 break
             except HTTPError as exc:
-                if include_effort and not dropped_effort and exc.code in (400, 422):
-                    self._send_effort = False
+                body = ""
+                try:
+                    body = exc.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    pass
+                # Fix M23: only drop reasoning params when the 400/422 error actually refers to them (and per-request!)
+                if include_effort and not dropped_effort and exc.code in (400, 422) and _EFFORT_ERR_RE.search(body):
                     include_effort = False
                     dropped_effort = True
                     payload.pop("reasoning_effort", None)
@@ -169,11 +219,6 @@ class OpenAICompatProvider:
                 if exc.code in (429, 502, 503, 504) and attempt < self.max_retries:
                     time.sleep(min(4.0, 0.5 * (2 ** attempt)))
                     continue
-                body = ""
-                try:
-                    body = exc.read().decode("utf-8", errors="replace")[:400]
-                except Exception:
-                    pass
                 raise RuntimeError(f"LLM HTTP {exc.code} from {self.endpoint}: {body}") from exc
             except URLError as exc:
                 if attempt < self.max_retries:
@@ -188,6 +233,8 @@ class OpenAICompatProvider:
             return ""
         msg = choices[0].get("message") or {}
         content = msg.get("content")
+        if content is None:
+            return ""
         return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
 
     def _record_usage(self, usage: dict[str, Any]) -> None:
@@ -216,4 +263,6 @@ class OpenAICompatProvider:
         if not eff and tier_hint:
             th = str(tier_hint).strip().lower()
             eff = "none" if th in ("fast", "none", "off") else th
+        if not eff and self.default_reasoning_effort:
+            eff = self.default_reasoning_effort
         return await asyncio.to_thread(self._sync_call, sys_prompt, user_prompt, eff)

@@ -20,7 +20,7 @@ from typing import Any
 
 from .client import MemoryChunks
 
-SERVER_INFO = {"name": "memory-chunks", "version": "0.1.0"}
+SERVER_INFO = {"name": "memory-chunks", "version": "0.1.1"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -100,12 +100,15 @@ def handle_tool_call(engine: MemoryChunks, name: str, args: dict[str, Any]) -> d
     if not isinstance(args, dict):
         raise ValueError("Tool arguments must be a JSON object")
     if name == "ingest_message":
+        raw_mid = args.get("message_id")
+        if raw_mid is not None and not isinstance(raw_mid, str):
+            raise ValueError("Argument 'message_id' must be a string")
         mid = engine.ingest(
             _require_str(args, "chat_id"),
             uid=_require_str(args, "uid"),
             name=_require_str(args, "name"),
             text=_require_str(args, "text"),
-            message_id=args.get("message_id"),
+            message_id=raw_mid,
             role=str(args.get("role") or "user"),
             reply_to_id=str(args.get("reply_to_id") or ""),
             reply_preview=str(args.get("reply_preview") or ""),
@@ -146,6 +149,8 @@ def dispatch_rpc(engine: MemoryChunks, req: dict[str, Any]) -> dict[str, Any] | 
     params = req.get("params") or {}
     if method.startswith("notifications/"):
         return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "initialize":
         return {
             "jsonrpc": "2.0",
@@ -189,18 +194,19 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-disk-cache", action="store_true")
     ns = parser.parse_args(argv)
 
-    has_key = bool(
+    # Fix H3 & M26: enable provider whenever ANY key OR base_url (e.g. keyless local Ollama) is configured,
+    # delegating paired key+URL resolution directly to OpenAICompatProvider!
+    has_llm_env = bool(
         os.environ.get("MEMORY_CHUNKS_API_KEY")
         or os.environ.get("DEEPSEEK_API_KEY")
         or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("MEMORY_CHUNKS_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
     )
+    from .providers import OpenAICompatProvider
     engine = MemoryChunks(
         ns.db,
-        api_key=None if not has_key else (
-            os.environ.get("MEMORY_CHUNKS_API_KEY")
-            or os.environ.get("DEEPSEEK_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-        ),
+        llm_call=OpenAICompatProvider() if has_llm_env else None,
         mempack=not ns.no_mempack,
         disk_cache=not ns.no_disk_cache,
     )
@@ -223,6 +229,9 @@ def main(argv: list[str] | None = None) -> None:
             try:
                 req = json.loads(line)
             except json.JSONDecodeError:
+                err_resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+                sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
                 continue
             if not isinstance(req, dict):
                 continue

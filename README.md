@@ -12,9 +12,9 @@ Traditional "LLM summary memory" permanently destroys model numbers, exact times
 
 **Memory Chunks** keeps every original message in a single SQLite WAL database and solves real-world group-chat retrieval structurally:
 
-- **Zero Required Dependencies**: Pure Python `>=3.10` standard library (`sqlite3`, `asyncio`, `zlib`/`marshal`). Optional `zstandard` accelerates L0 cache further.
+- **Zero Required Dependencies**: Pure Python `>=3.10` standard library (`sqlite3`, `asyncio`, `zlib`/`hmac`/`json`). Optional `zstandard` accelerates L0 cache further.
 - **3-Layer Lossless Compression (ZIP-Inspired)**:
-  - **L0 Solid Disk Cache (`.zonepack.v46`)**: Persists pre-merged dormant-zone inverted postings with Copy-on-Write for active zones (**2.44x faster** cold start on 38k messages).
+  - **L0 Solid Disk Cache (`<db>.<scope>.zonepack.v46`)**: Persists pre-merged dormant-zone inverted postings in **HMAC-SHA256 authenticated JSON** (zero `marshal`, Copy-on-Write for active zones, per-scope LRU pruning).
   - **L1 `MemPack` Lossless Codec**: Hoists `>=2x` non-colliding speakers to a compact `#D` header, elides same-minute timestamps, folds `<=30s` same-speaker bursts (`| m:ID`), and deduplicates repeated copypasta via LZSS back-references (`=m:ID`) — saving **22%–28.5% tokens** while keeping **100% verbatim text, exact `HH:MM`, inline `(u:UID)` for colliding names, and `(@bot)` guards**.
   - **L2 Central Directory**: Zero-LLM per-zone metadata (`min_ts/max_ts`, active UIDs, rare terms).
 - **Forensic Group-Chat Retrieval**:
@@ -117,7 +117,7 @@ Evaluated end-to-end across **500 real long-horizon group-chat questions** (1.4k
 | **5 Synthetic Worlds (196 theorems)** | `84.44%` (`27 FAIL`) | **`98.47%`** (`2 FAIL`) | **+14.03 pp / -92.6% FAIL** |
 | **Avg Reader Tokens (500q)** | `9,985 tok` | **`7,897 tok`** | **-20.9%** |
 | **KV Prefix Cache Hit Rate (500q)** | `36.3%` | **`38.8%`** (up to `40.9%`) | **+2.5 pp** |
-| **38k Cold Index Load** | `1,378.5 ms` | **`564.4 ms`** | **-59.1% (2.44x faster)** |
+| **38k Cold Index Load** | `1,378.5 ms` | **`1,021–1,137 ms`** (HMAC-JSON, zero `marshal`) | **-17.5% to -25.9% (safe JSON + HMAC)** |
 | **Avg Rounds / Est. Recall Latency (5 worlds)** | `1.63` / `4,319 ms` | **`1.17`** / **`2,146 ms`** | **-28.2% / -50.3%** |
 
 ---

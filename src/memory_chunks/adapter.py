@@ -11,7 +11,7 @@ Outputs: 结构化回忆结论字典、热区上下文包、名册/提及提示�
 
 from __future__ import annotations
 
-import asyncio, logging, time
+import asyncio, logging, time, uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -56,7 +56,15 @@ class DualAttentionMemoryBackend:
         mempack: bool = True, disk_cache: bool = True, kb_enabled: bool = True, kb_max_blocks: int = 3, history_window: int = 30,
     ) -> None:
         self.db_path = Path(db_path)
-        self.identity_db_path = Path(identity_db_path) if identity_db_path is not None else self.db_path.with_name("identities.sqlite3")
+        if identity_db_path is not None:
+            self.identity_db_path = Path(identity_db_path)
+        else:
+            # Fix M5: derive per-DB identity store to prevent multi-tenant leaks (keep legacy memory.sqlite3 + identities.sqlite3 compat!)
+            legacy_id = self.db_path.with_name("identities.sqlite3")
+            if self.db_path.name == "memory.sqlite3" and legacy_id.exists():
+                self.identity_db_path = legacy_id
+            else:
+                self.identity_db_path = self.db_path.with_name(f"{self.db_path.stem}_identities.sqlite3")
         self.reader_model = str(reader_model or DEFAULT_READER_MODEL).strip()
         self.reasoning_effort = str(reasoning_effort or DEFAULT_REASONING_EFFORT).strip()
         self._llm_call: LLMCallFn | None = llm_call
@@ -103,7 +111,10 @@ class DualAttentionMemoryBackend:
             refresh=bool(refresh), session=session, llm_call=llm_call or self._llm_call,
             fast_first=fast_first, smart_gate=smart_gate,
         )
-        text = render_recall(res) or res.answer or "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
+        # Fix H2: NEVER leak unverified res.answer into rendered handoff text when found=False!
+        text = render_recall(res) if res.found else "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
+        if not text:
+            text = "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
         return {
             "ok": True, "backend": self.name, "room_id": chat, "model": self.reader_model, "reasoning_effort": self.reasoning_effort,
             "found": res.found, "answer": res.answer, "text": text, "evidence": res.evidence, "rounds": res.rounds,
@@ -168,8 +179,9 @@ class DualAttentionMemoryBackend:
             atype = str(assistant_msg_type or "text").strip() or "text"
             if atype == "text" and arefs:
                 atype = str(arefs[0].get("type") or arefs[0].get("kind") or "image").strip() or "image"
+            a_ext = bot_ext or (f"assistant:{message_id}" if str(message_id or "").strip() else f"assistant:auto:{uuid.uuid4().hex[:12]}")
             await asyncio.to_thread(
-                self.store.record, chat, bot_ext or f"assistant:{message_id}", "bot:tangent",
+                self.store.record, chat, a_ext, "bot:assistant",
                 self.v2_config.bot_name, assistant_text.strip(), role="assistant", chat_name=room_name,
                 source_channel=platform or "legacy", msg_type=atype, media_refs=arefs or None,
             )
@@ -200,7 +212,7 @@ class DualAttentionMemoryBackend:
             eff_type = str(refs[0].get("type") or refs[0].get("kind") or "image").strip() or "image"
         rec_extra = {**dict(extra or {}), "origin": "operator_passthrough"}
         mid = await asyncio.to_thread(
-            self.store.record, chat, str(external_id or "").strip(), "bot:tangent", self.v2_config.bot_name,
+            self.store.record, chat, str(external_id or "").strip(), "bot:assistant", self.v2_config.bot_name,
             clean_txt, role="assistant", created=float(timestamp) if timestamp is not None else None,
             chat_name=room_name, source_channel=platform or "qq_official", msg_type=eff_type,
             media_refs=refs or None, extra=rec_extra,
@@ -267,11 +279,12 @@ class DualAttentionMemoryBackend:
         speaker: str | None = None, since_ts: float | None = None, until_ts: float | None = None,
     ) -> list[dict[str, Any]]:
         """MemoryRecallPlugin-compatible synchronous BM25/Dual-Attention search respecting cross-chat allowlist."""
-        chat = _norm_room_id(room_id) if str(room_id or "").strip() else self._default_chat()
-        if not chat:
+        # Fix M4: NEVER fall back to another room's messages when room_id is empty!
+        if not str(room_id or "").strip():
             return []
+        chat = _norm_room_id(room_id)
         aliases, u2c = self.service._identity_alias_maps()
-        idx, _ = get_or_load_index(self.store, chat, cross_chat=self.service.can_cross_chat(chat), identity_rev=self.service.identity_revision(), extra_aliases=aliases or None, uid_to_canon=u2c or None)
+        idx, _ = get_or_load_index(self.store, chat, cross_chat=self.service.can_cross_chat(chat), identity_rev=self.service.identity_revision(), extra_aliases=aliases or None, uid_to_canon=u2c or None, disk_cache=bool(self.v2_config.memory.disk_cache))
         sp = str(speaker or "").strip()
         exp_uid = self.identity_store.canonicalize_uid(sp) if (sp and (is_qq_number(sp) or is_hex_openid(sp))) else ""
         eff_q = f"{sp} {query}".strip() if (sp and not exp_uid) else str(query or "").strip()

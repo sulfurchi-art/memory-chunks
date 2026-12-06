@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import json, math, re, sqlite3, threading, time, uuid
+import json, math, re, secrets, sqlite3, threading, time, uuid
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +132,51 @@ class MemoryStore:
         r = db.execute("SELECT value FROM store_meta WHERE key='blocks_frozen'").fetchone()
         return bool(r and str(r["value"]).strip().lower() in ("1", "true", "yes"))
 
+    def _content_rev_tx(self, db: sqlite3.Connection) -> int:
+        r = db.execute("SELECT value FROM store_meta WHERE key='content_rev'").fetchone()
+        try:
+            return int(r["value"]) if r else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def _bump_content_rev_tx(self, db: sqlite3.Connection) -> int:
+        nxt = self._content_rev_tx(db) + 1
+        db.execute(
+            "INSERT OR REPLACE INTO store_meta(key,value,updated) VALUES('content_rev',?,?)",
+            (str(nxt), time.time()),
+        )
+        return nxt
+
+    def content_rev(self) -> int:
+        with self.db(write=False) as db:
+            return self._content_rev_tx(db)
+
+    def sidecar_hmac_key(self) -> bytes:
+        """Return per-DB 32-byte HMAC key stored in store_meta (created lazily when DB is writable)."""
+        with self.db(write=False) as db:
+            r = db.execute("SELECT value FROM store_meta WHERE key='sidecar_hmac_key'").fetchone()
+            if r and r["value"]:
+                try:
+                    return bytes.fromhex(str(r["value"]))
+                except ValueError:
+                    pass
+        try:
+            with self.db(write=True) as db:
+                r = db.execute("SELECT value FROM store_meta WHERE key='sidecar_hmac_key'").fetchone()
+                if r and r["value"]:
+                    try:
+                        return bytes.fromhex(str(r["value"]))
+                    except ValueError:
+                        pass
+                key_hex = secrets.token_hex(32)
+                db.execute(
+                    "INSERT OR REPLACE INTO store_meta(key,value,updated) VALUES('sidecar_hmac_key',?,?)",
+                    (key_hex, time.time()),
+                )
+                return bytes.fromhex(key_hex)
+        except sqlite3.Error:
+            return b""
+
     def is_frozen(self) -> bool:
         now = time.monotonic()
         if self._frozen_cache is not None and now - self._frozen_cache[1] < 2.0: return self._frozen_cache[0]
@@ -182,12 +227,33 @@ class MemoryStore:
         if self.is_frozen():
             return 0
         norm = chat_id(chat)
+        with self.db(write=False) as db:
+            crow = db.execute("SELECT 1 FROM chats WHERE chat=?", (norm,)).fetchone()
+            if crow is None:
+                return 0
+            cur = db.execute("SELECT last_linked_id FROM memory_zone_cursor WHERE chat=?", (norm,)).fetchone()
+            last_id = int(cur["last_linked_id"]) if cur else 0
+            has_unlinked = db.execute(
+                "SELECT 1 FROM messages m LEFT JOIN memory_zone_links zl ON zl.message_id=m.id WHERE m.chat=? AND (m.id>? OR zl.message_id IS NULL) LIMIT 1",
+                (norm, last_id),
+            ).fetchone()
+            if has_unlinked is None:
+                return 0
         with self.db(write=True) as db:
             if self._is_frozen_tx(db):
                 return 0
-            limit = int(self._decode_chat(self._ensure_chat_tx(db, norm))["settings"].get("block_tokens") or 50000)
-            cur = db.execute("SELECT last_linked_id FROM memory_zone_cursor WHERE chat=?", (norm,)).fetchone()
-            rows = [(int(r["id"]), _zone_cost(str(r["name"]), str(r["text"]))) for r in db.execute("SELECT id,name,text FROM messages WHERE chat=? AND id>? ORDER BY id ASC", (norm, int(cur["last_linked_id"]) if cur else 0)).fetchall()]
+            crow = db.execute("SELECT * FROM chats WHERE chat=?", (norm,)).fetchone()
+            if crow is None:
+                return 0
+            limit = int(self._decode_chat(crow)["settings"].get("block_tokens") or 50000)
+            rows = [
+                (int(r["id"]), _zone_cost(str(r["name"]), str(r["text"])))
+                for r in db.execute(
+                    "SELECT m.id,m.name,m.text FROM messages m LEFT JOIN memory_zone_links zl ON zl.message_id=m.id "
+                    "WHERE m.chat=? AND zl.message_id IS NULL ORDER BY m.id ASC",
+                    (norm,),
+                ).fetchall()
+            ]
             return self._link_rows_tx(db, norm, rows, limit)
 
     def _find_ext_tx(self, db: sqlite3.Connection, norm: str, ext: str) -> sqlite3.Row | None:
@@ -212,11 +278,25 @@ class MemoryStore:
             db.execute("INSERT OR REPLACE INTO message_roles(message_id,role) VALUES(?,?)", (mid, "assistant" if str(role) == "assistant" else "user"))
             if any((source_channel != "legacy", msg_type != "text", sender_card, sender_role != "member", reply_to_ext_id, reply_preview, mentions, media_refs, alt_external_id, extra)):
                 db.execute("INSERT OR REPLACE INTO message_rich_meta(message_id,source_channel,msg_type,sender_card,sender_role,reply_to_ext_id,reply_preview,mentions_json,media_refs_json,extra_json,alt_external_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (mid, source_channel, msg_type, sender_card, sender_role, reply_to_ext_id, reply_preview, json.dumps(mentions or [], ensure_ascii=False), json.dumps((media_refs or [])[:12], ensure_ascii=False), json.dumps(extra or {}, ensure_ascii=False), alt_external_id))
-            self._link_rows_tx(db, norm, [(mid, _zone_cost(str(name or ""), str(text or "")))], int(self._decode_chat(crow)["settings"].get("block_tokens") or 50000))
+            limit = int(self._decode_chat(crow)["settings"].get("block_tokens") or 50000)
+            # Fix M6: link any pre-existing unlinked legacy messages before advancing cursor to `mid`
+            cur_z = db.execute("SELECT last_linked_id FROM memory_zone_cursor WHERE chat=?", (norm,)).fetchone()
+            if cur_z is None:
+                prior = [
+                    (int(r["id"]), _zone_cost(str(r["name"]), str(r["text"])))
+                    for r in db.execute(
+                        "SELECT m.id,m.name,m.text FROM messages m LEFT JOIN memory_zone_links zl ON zl.message_id=m.id "
+                        "WHERE m.chat=? AND m.id<? AND zl.message_id IS NULL ORDER BY m.id ASC",
+                        (norm, mid),
+                    ).fetchall()
+                ]
+                if prior:
+                    self._link_rows_tx(db, norm, prior, limit)
+            self._link_rows_tx(db, norm, [(mid, _zone_cost(str(name or ""), str(text or "")))], limit)
             return mid
 
     def mark_recalled(self, chat: str, external_id: str, *, recalled_at: float | None = None) -> bool:
-        """Mark recalled WITHOUT bumping chat.revision (fixes M-P1-7)."""
+        """Mark recalled WITHOUT bumping chat.revision (bumps store_meta.content_rev for cross-process consistency)."""
         norm, ext = chat_id(chat), str(external_id or "").strip()
         if not ext or self.is_frozen():
             return False
@@ -224,6 +304,7 @@ class MemoryStore:
             if self._is_frozen_tx(db) or (row := self._find_ext_tx(db, norm, ext)) is None:
                 return False
             db.execute("INSERT INTO message_rich_meta(message_id,recalled,recalled_at) VALUES(?,1,?) ON CONFLICT(message_id) DO UPDATE SET recalled=1,recalled_at=MAX(message_rich_meta.recalled_at,excluded.recalled_at)", (int(row["id"]), float(recalled_at) if recalled_at is not None else time.time()))
+            self._bump_content_rev_tx(db)
             return True
 
     def backfill_media_ref(self, chat: str, external_id: str, *, media_id: str = "", url: str = "", local_path: str = "", media_type: str = "image", filename: str = "") -> bool:
@@ -270,6 +351,7 @@ class MemoryStore:
                 "ON CONFLICT(message_id) DO UPDATE SET extra_json=excluded.extra_json",
                 (mid, json.dumps(cur_extra, ensure_ascii=False)),
             )
+            self._bump_content_rev_tx(db)
             return True
 
     def chat_info(self, chat: str) -> dict[str, Any] | None:
@@ -316,7 +398,13 @@ class MemoryStore:
         _ = chat_id(primary_chat)
         with self.db() as db:
             chats = [r for r in db.execute("SELECT chat,revision FROM chats").fetchall() if not is_synthetic_chat(r["chat"])]
-            return (sum(int(r["revision"]) for r in chats), len(chats), int(db.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]), int(db.execute("SELECT COUNT(*) FROM memory_zones").fetchone()[0]))
+            max_id = int(db.execute(
+                "SELECT COALESCE(MAX(id),0) FROM messages WHERE chat NOT LIKE 'selfverify_%' AND chat NOT LIKE '%_selfverify_%'"
+            ).fetchone()[0])
+            zcnt = int(db.execute(
+                "SELECT COUNT(*) FROM memory_zones WHERE chat NOT LIKE 'selfverify_%' AND chat NOT LIKE '%_selfverify_%'"
+            ).fetchone()[0])
+            return (sum(int(r["revision"]) for r in chats), len(chats), max_id, zcnt)
 
     def _build_snapshot(self, primary_chat: str, *, cross_chat: bool, sync: bool) -> dict[str, Any]:
         prim = chat_id(primary_chat)
@@ -349,7 +437,8 @@ class MemoryStore:
             msgs = [_row_to_msg(r, zone=o2v.get((str(r["chat"]), int(r["zone"]) if r["zone"] is not None else 1), 1)) for r in mrows if not is_synthetic_chat(r["chat"])]
             erows = db.execute(f"{_ENT_SELECT} WHERE status='active' ORDER BY pinned DESC,updated DESC").fetchall() if cross_chat else db.execute(f"{_ENT_SELECT} WHERE chat=? AND status='active' ORDER BY pinned DESC,updated DESC", (prim,)).fetchall()
             entries = [{**dict(e), "orig_chat": str(e["chat"])} for e in erows if not is_synthetic_chat(e["chat"])]
-        return {"scope": f"{prim}::all_chats" if cross_chat else prim, "primary_chat": prim, "is_cross_chat": cross_chat, "revision": sum(int(r["revision"]) for r in crows) if crows else 1, "chat_count": len(crows) if cross_chat else 1, "max_msg_id": max((m["id"] for m in msgs), default=0), "zone_count": len(zones), "settings": settings, "chat_names": chat_names or {prim: ""}, "zones": zones, "zone_origin": zone_origin, "messages": msgs, "entries": entries}
+            crev = self._content_rev_tx(db)
+        return {"scope": f"{prim}::all_chats" if cross_chat else prim, "primary_chat": prim, "is_cross_chat": cross_chat, "revision": sum(int(r["revision"]) for r in crows) if crows else 0, "content_rev": crev, "chat_count": len(crows) if cross_chat else 1, "max_msg_id": max((m["id"] for m in msgs), default=0), "zone_count": len(zones), "settings": settings, "chat_names": chat_names or {prim: ""}, "zones": zones, "zone_origin": zone_origin, "messages": msgs, "entries": entries}
 
     def snapshot(self, chat: str, *, sync: bool = True) -> dict[str, Any]:
         return self._build_snapshot(chat, cross_chat=False, sync=sync)

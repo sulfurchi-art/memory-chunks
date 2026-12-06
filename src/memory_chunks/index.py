@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, timedelta, timezone
-import hashlib, marshal, math, os, re, threading, time, zlib
+import hashlib, hmac, json, math, os, re, threading, time, zlib
 from pathlib import Path
 from threading import Lock
 from typing import Any, Mapping, Sequence
@@ -50,8 +50,8 @@ _FILLER_LINE_RE = re.compile(
     r"^(?:哈哈+|呵+|草+|笑死|确实|好[的呀啊吧]?|嗯+|哦+|行[吧呀]?|牛[啊呀逼]?|6+|1+|\?+|？+|!+|！+|\.+|。+|收到|可以|没毛病|nb|ok)$",
     re.I,
 )
-_DISK_CACHE_CODEC_VER = "v46_solid_3"
-_DISK_CACHE_MEM: dict[str, tuple[float, dict[str, Any]]] = {}
+_DISK_CACHE_CODEC_VER = "v46_json_hmac_4"
+_DISK_CACHE_MEM: dict[tuple[str, str], tuple[float, int, Any]] = {}
 
 
 def extract_lead_mentions(text: str) -> tuple[list[tuple[str, str]], str]:
@@ -82,16 +82,32 @@ def _indexable_text(m: dict[str, Any]) -> str:
     return f"{txt} {msum}" if msum else txt
 
 
-def _sidecar_path(db_key: str) -> Path | None:
+def _sidecar_path(db_key: str, scope: str = "") -> Path | None:
     if not db_key or ":memory:" in db_key:
         return None
     p = Path(db_key)
-    return p.with_name(f"{p.name}.zonepack.v46")
+    if scope:
+        sh = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:12]
+        return p.with_name(f"{p.name}.{sh}.zonepack.v46")
+    found = sorted(p.parent.glob(f"{p.name}.*.zonepack.v46"), key=lambda x: x.stat().st_mtime, reverse=True)
+    return found[0] if found else p.with_name(f"{p.name}.zonepack.v46")
 
 
 _MAX_SIDECAR_COMPRESSED = 64 * 1024 * 1024
 _MAX_SIDECAR_RAW = 128 * 1024 * 1024
-_SIDECAR_MAGIC = b"MC46"
+_MAX_SIDECARS_PER_DB = 16
+_SIDECAR_MAGIC = b"MC4H"
+_SPOOF_TAG_RE = re.compile(r"\((?:u:|@bot)[^)]*\)", re.I)
+
+
+def _safe_display_label(name: str) -> str:
+    """Strip prompt-structure spoofing sequences like `(u:10001)` or `(@bot)` from user-supplied display names."""
+    return _SPOOF_TAG_RE.sub("", clean_display_name(name)).strip()
+
+
+def _escape_user_body(raw: str) -> str:
+    """Neutralize user-typed `[图摘:` markers so user text cannot spoof system media summaries."""
+    return raw.replace("[图摘:", "［图摘:") if "[图摘:" in raw else raw
 
 
 def _media_summary_digest(zmsgs: Sequence[dict[str, Any]]) -> int:
@@ -102,67 +118,105 @@ def _media_summary_digest(zmsgs: Sequence[dict[str, Any]]) -> int:
     return crc
 
 
-def _load_disk_solid_cache(db_key: str) -> dict[str, Any]:
-    sp = _sidecar_path(db_key)
+def _prune_sidecars(db_key: str) -> None:
+    try:
+        p = Path(db_key)
+        files = sorted(p.parent.glob(f"{p.name}.*.zonepack.v46"), key=lambda x: x.stat().st_mtime, reverse=True)
+        for old in files[_MAX_SIDECARS_PER_DB:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _load_disk_solid_cache(db_key: str, scope: str, hmac_key: bytes) -> tuple[Any, dict[str, list[tuple[int, float]]], dict[int, int], list[dict[str, Any]]] | None:
+    if not hmac_key:
+        return None
+    sp = _sidecar_path(db_key, scope)
     if sp is None or sp.is_symlink() or not sp.is_file():
-        return {}
+        return None
     try:
         st = sp.stat()
         if st.st_size < 37 or st.st_size > _MAX_SIDECAR_COMPRESSED:
-            return {}
-        mtime = st.st_mtime
+            return None
+        ck = (db_key, scope)
         with _CACHE_LOCK:
-            if (hit := _DISK_CACHE_MEM.get(db_key)) is not None and hit[0] == mtime:
-                return hit[1]
+            if (hit := _DISK_CACHE_MEM.get(ck)) is not None and hit[0] == st.st_mtime and hit[1] == st.st_size:
+                return hit[2]
         blob = sp.read_bytes()
         if len(blob) < 37 or not blob.startswith(_SIDECAR_MAGIC):
-            return {}
+            return None
         codec = blob[4:5]
-        expected_sha = blob[5:37]
+        expected_mac = blob[5:37]
         comp = blob[37:]
         if codec == b"Z":
             if _zstd is None:
-                return {}
+                return None
             raw = _zstd.ZstdDecompressor().decompress(comp, max_output_size=_MAX_SIDECAR_RAW)
         elif codec == b"L":
             dec = zlib.decompressobj()
             raw = dec.decompress(comp, _MAX_SIDECAR_RAW + 1)
             if len(raw) > _MAX_SIDECAR_RAW or not dec.eof:
-                return {}
+                return None
         else:
-            return {}
-        if hashlib.sha256(raw).digest() != expected_sha:
-            return {}
-        payload = marshal.loads(raw)
-        if not isinstance(payload, dict) or payload.get("ver") != _DISK_CACHE_CODEC_VER:
-            return {}
-        solids = payload.get("solids") if isinstance(payload.get("solids"), dict) else {}
+            return None
+        # Fix H6: Cryptographic HMAC-SHA256 verification BEFORE safe JSON deserialization (ZERO marshal!)
+        actual_mac = hmac.new(hmac_key, raw, hashlib.sha256).digest()
+        if not hmac.compare_digest(actual_mac, expected_mac):
+            return None
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict) or payload.get("ver") != _DISK_CACHE_CODEC_VER or payload.get("scope") != scope:
+            return None
+        sig_raw = payload.get("sig")
+        p_raw = payload.get("postings")
+        dl_raw = payload.get("doc_len")
+        cd_raw = payload.get("central_dir")
+        if not (isinstance(sig_raw, list) and isinstance(p_raw, dict) and isinstance(dl_raw, list) and isinstance(cd_raw, list)):
+            return None
+        sig_t = tuple(tuple(x) for x in sig_raw)
+        postings = p_raw
+        doc_len = dict(dl_raw)
+        entry = (sig_t, postings, doc_len, cd_raw)
         with _CACHE_LOCK:
-            _DISK_CACHE_MEM[db_key] = (mtime, solids)
-        return solids
+            _DISK_CACHE_MEM[ck] = (st.st_mtime, st.st_size, entry)
+        return entry
     except Exception:
-        return {}
+        return None
 
 
-def _save_disk_solid_cache(db_key: str, solids: dict[str, Any]) -> None:
-    sp = _sidecar_path(db_key)
-    if sp is None or sp.is_symlink() or not solids:
+def _save_disk_solid_cache(db_key: str, scope: str, hmac_key: bytes, entry: tuple[Any, dict[str, list[tuple[int, float]]], dict[int, int], list[dict[str, Any]]]) -> None:
+    if not hmac_key:
+        return
+    sp = _sidecar_path(db_key, scope)
+    if sp is None or sp.is_symlink():
         return
     tmp = sp.with_name(f"{sp.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        raw = marshal.dumps({"ver": _DISK_CACHE_CODEC_VER, "solids": solids}, 4)
+        sig_t, postings, doc_len, central_dir = entry
+        payload = {
+            "ver": _DISK_CACHE_CODEC_VER,
+            "scope": scope,
+            "sig": [list(x) for x in sig_t],
+            "postings": postings,
+            "doc_len": list(doc_len.items()),
+            "central_dir": central_dir,
+        }
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         if len(raw) > _MAX_SIDECAR_RAW:
             return
-        digest = hashlib.sha256(raw).digest()
+        mac = hmac.new(hmac_key, raw, hashlib.sha256).digest()
         if _zstd is not None:
-            blob = _SIDECAR_MAGIC + b"Z" + digest + _zstd.ZstdCompressor(level=1).compress(raw)
+            blob = _SIDECAR_MAGIC + b"Z" + mac + _zstd.ZstdCompressor(level=1).compress(raw)
         else:
-            blob = _SIDECAR_MAGIC + b"L" + digest + zlib.compress(raw, level=1)
+            blob = _SIDECAR_MAGIC + b"L" + mac + zlib.compress(raw, level=1)
         tmp.write_bytes(blob)
         os.replace(tmp, sp)
-        mtime = sp.stat().st_mtime
+        st = sp.stat()
         with _CACHE_LOCK:
-            _DISK_CACHE_MEM[db_key] = (mtime, dict(solids))
+            _DISK_CACHE_MEM[(db_key, scope)] = (st.st_mtime, st.st_size, entry)
+        _prune_sidecars(db_key)
     except Exception:
         try:
             if tmp.exists():
@@ -338,11 +392,11 @@ def _split_query_clauses(query: str) -> list[str]:
     return []
 
 def format_msg_line(m: dict[str, Any], *, max_chars: int = 900, reply_mid: int | None = None) -> str:
-    txt = _INVISIBLE_RE.sub("", str(m.get("text") or "")).replace("\r", "").replace("\n", " / ").strip()
+    txt = _escape_user_body(_INVISIBLE_RE.sub("", str(m.get("text") or "")).replace("\r", "").replace("\n", " / ").strip())
     msum = _INVISIBLE_RE.sub("", str(m.get("media_summary") or "")).replace("\r", "").replace("\n", " ").strip()
     if msum and msum[:16] not in txt:
         txt = f"{txt} [图摘: {msum}]".strip()
-    rp = _INVISIBLE_RE.sub("", str(m.get("reply_preview") or "")).replace("\r", "").replace("\n", " ").strip()
+    rp = _escape_user_body(_INVISIBLE_RE.sub("", str(m.get("reply_preview") or "")).replace("\r", "").replace("\n", " ").strip())
     if rp and "[引用" not in txt and "[回复" not in txt:
         rtag = f"[回复 m:{reply_mid}: {rp[:36]}]" if reply_mid else f"[回复:{rp[:44]}]"
         txt = f"{rtag} {txt}".strip()
@@ -350,7 +404,7 @@ def format_msg_line(m: dict[str, Any], *, max_chars: int = 900, reply_mid: int |
     if m.get("recalled"): txt = f"[已撤回] {txt}"
     tag = "@bot" if m.get("role") == "assistant" else f"u:{m['uid']}"
     tm = f"{'~' if m.get('time_estimated') else ''}{datetime.fromtimestamp(m['created'], TZ_CN).strftime('%H:%M')}"
-    return f"[m:{m['id']}] {tm} {clean_display_name(m.get('name') or '') or tag}({tag}): {txt}"
+    return f"[m:{m['id']}] {tm} {_safe_display_label(m.get('name') or '') or tag}({tag}): {txt}"
 
 def _render_msgs(msgs: list[dict[str, Any]], *, bot_max_chars: int = 900, ext_to_mid: Mapping[tuple[str, str], int] | None = None) -> tuple[list[str], dict[int, dict[str, Any]], set[tuple[str, int]]]:
     lines, added, zones, last_day = [], {}, set(), ""
@@ -413,9 +467,9 @@ def _index_zone_into(
 class DualAttentionIndex:
     """In-memory BM25 + roster + chapter index supporting O(delta) incremental forks."""
 
-    def __init__(self, *, db_key: str, scope: str, primary_chat: str, is_cross_chat: bool, revision: int, chat_count: int, zone_count: int, chat_names: dict[str, str], zone_origin: dict[int, tuple[str, int]], zone_states: dict[tuple[str, int], str], entries: list[dict[str, Any]], messages: list[dict[str, Any]], postings: dict[str, list[tuple[int, float]]], doc_len: dict[int, int], msg_cost: dict[int, int], delta_count: int = 0, extra_aliases: Mapping[str, Sequence[str]] | None = None, uid_to_canon: Mapping[str, str] | None = None, central_directory: list[dict[str, Any]] | None = None) -> None:
+    def __init__(self, *, db_key: str, scope: str, primary_chat: str, is_cross_chat: bool, revision: int, chat_count: int, zone_count: int, chat_names: dict[str, str], zone_origin: dict[int, tuple[str, int]], zone_states: dict[tuple[str, int], str], entries: list[dict[str, Any]], messages: list[dict[str, Any]], postings: dict[str, list[tuple[int, float]]], doc_len: dict[int, int], msg_cost: dict[int, int], delta_count: int = 0, extra_aliases: Mapping[str, Sequence[str]] | None = None, uid_to_canon: Mapping[str, str] | None = None, central_directory: list[dict[str, Any]] | None = None, content_rev: int = 0) -> None:
         self.db_key, self.scope, self.primary_chat, self.is_cross_chat = db_key, scope, primary_chat, is_cross_chat
-        self.revision, self.chat_count, self.zone_count = revision, chat_count, zone_count
+        self.revision, self.content_rev, self.chat_count, self.zone_count = revision, int(content_rev), chat_count, zone_count
         self.chat_names, self.zone_origin, self.zone_states = chat_names, zone_origin, zone_states
         self.central_directory: list[dict[str, Any]] = list(central_directory or ())
         self._origin_to_vno, self.entries, self.messages, self.msg_by_id = {v: k for k, v in zone_origin.items()}, entries, messages, {m["id"]: m for m in messages}
@@ -526,7 +580,7 @@ class DualAttentionIndex:
                 self.alias_to_uids[clean_display_name(tok).lower()].add(uid)
 
     @classmethod
-    def from_snapshot(cls, db_key: str, snap: dict[str, Any], *, extra_aliases: Mapping[str, Sequence[str]] | None = None, uid_to_canon: Mapping[str, str] | None = None, disk_cache: bool = True) -> "DualAttentionIndex":
+    def from_snapshot(cls, db_key: str, snap: dict[str, Any], *, extra_aliases: Mapping[str, Sequence[str]] | None = None, uid_to_canon: Mapping[str, str] | None = None, disk_cache: bool = True, hmac_key: bytes = b"") -> "DualAttentionIndex":
         msgs, zones, by_vno = snap["messages"], snap["zones"], defaultdict(list)
         for m in msgs:
             by_vno[int(m["zone"])].append(m)
@@ -543,10 +597,9 @@ class DualAttentionIndex:
         central_dir: list[dict[str, Any]] = []
         cow_touched: set[str] | None = None
         solid_hit = False
-        if disk_cache and dormant_sig:
-            solids = _load_disk_solid_cache(db_key)
-            entry = solids.get(scope)
-            if isinstance(entry, tuple) and len(entry) == 4 and entry[0] == dormant_sig:
+        if disk_cache and dormant_sig and hmac_key:
+            entry = _load_disk_solid_cache(db_key, scope, hmac_key)
+            if entry is not None and entry[0] == dormant_sig:
                 postings = dict(entry[1])
                 doc_len = dict(entry[2])
                 central_dir = list(entry[3])
@@ -555,10 +608,8 @@ class DualAttentionIndex:
         if not solid_hit:
             for z in dormant_zones:
                 central_dir.append(_index_zone_into(z, by_vno.get(int(z["no"]), []), postings, doc_len))
-            if disk_cache and dormant_sig:
-                solids = dict(_load_disk_solid_cache(db_key))
-                solids[scope] = (dormant_sig, postings, doc_len, central_dir)
-                _save_disk_solid_cache(db_key, solids)
+            if disk_cache and dormant_sig and hmac_key:
+                _save_disk_solid_cache(db_key, scope, hmac_key, (dormant_sig, postings, doc_len, central_dir))
                 # Switch to copy-on-write before appending active zones so cached dormant lists stay immutable!
                 postings = dict(postings)
                 doc_len = dict(doc_len)
@@ -581,7 +632,7 @@ class DualAttentionIndex:
                         if cow_touched is not None and t not in cow_touched:
                             pl = list(pl); postings[t] = pl; cow_touched.add(t)
                         pl.append((mid, w))
-        return cls(db_key=db_key, scope=scope, primary_chat=snap["primary_chat"], is_cross_chat=bool(snap["is_cross_chat"]), revision=int(snap["revision"]), chat_count=int(snap["chat_count"]), zone_count=int(snap["zone_count"]), chat_names=dict(snap["chat_names"]), zone_origin=dict(snap["zone_origin"]), zone_states={(z["orig_chat"], z["orig_zone"]): z["state"] for z in zones}, entries=list(snap["entries"]), messages=list(msgs), postings=postings, doc_len=doc_len, msg_cost={}, delta_count=0, extra_aliases=extra_aliases, uid_to_canon=uid_to_canon, central_directory=central_dir)
+        return cls(db_key=db_key, scope=scope, primary_chat=snap["primary_chat"], is_cross_chat=bool(snap["is_cross_chat"]), revision=int(snap["revision"]), content_rev=int(snap.get("content_rev") or 0), chat_count=int(snap["chat_count"]), zone_count=int(snap["zone_count"]), chat_names=dict(snap["chat_names"]), zone_origin=dict(snap["zone_origin"]), zone_states={(z["orig_chat"], z["orig_zone"]): z["state"] for z in zones}, entries=list(snap["entries"]), messages=list(msgs), postings=postings, doc_len=doc_len, msg_cost={}, delta_count=0, extra_aliases=extra_aliases, uid_to_canon=uid_to_canon, central_directory=central_dir)
 
     def fork_with_delta(self, new_msgs: list[dict[str, Any]], zones_meta: list[tuple[str, int, str]] | None = None) -> "DualAttentionIndex | None":
         if not new_msgs:
@@ -604,7 +655,7 @@ class DualAttentionIndex:
                 if t not in touched:
                     new_p[t] = list(new_p.get(t, ())); touched.add(t)
                 new_p[t].append((m["id"], w))
-        return DualAttentionIndex(db_key=self.db_key, scope=self.scope, primary_chat=self.primary_chat, is_cross_chat=self.is_cross_chat, revision=self.revision, chat_count=self.chat_count, zone_count=self.zone_count, chat_names=self.chat_names, zone_origin=self.zone_origin, zone_states=self.zone_states, entries=self.entries, messages=sorted([*self.messages, *mapped], key=lambda r: (r["created"], r["id"])), postings=new_p, doc_len=new_dl, msg_cost=new_cost, delta_count=self.delta_count + len(mapped), extra_aliases=self._extra_aliases, uid_to_canon=self._uid_to_canon)
+        return DualAttentionIndex(db_key=self.db_key, scope=self.scope, primary_chat=self.primary_chat, is_cross_chat=self.is_cross_chat, revision=self.revision, content_rev=self.content_rev, chat_count=self.chat_count, zone_count=self.zone_count, chat_names=self.chat_names, zone_origin=self.zone_origin, zone_states=self.zone_states, entries=self.entries, messages=sorted([*self.messages, *mapped], key=lambda r: (r["created"], r["id"])), postings=new_p, doc_len=new_dl, msg_cost=new_cost, delta_count=self.delta_count + len(mapped), extra_aliases=self._extra_aliases, uid_to_canon=self._uid_to_canon, central_directory=self.central_directory)
 
     def resolve_subjects(self, query: str, asker_uid: str = "") -> dict[str, Any]:
         """Resolve UIDs & stripped query (M-P2-11: soft 1st-person, finditer ASCII boundary, filtered aliases)."""
@@ -676,7 +727,7 @@ class DualAttentionIndex:
         if any(k in q_lex_raw for k in _QUERY_SYNONYMS):
             return [], True
         q_lex = extract_lexemes(sq, is_query=True)
-        strong_terms = [t for t in q_lex if (t.startswith("t:") or (t.isascii() and len(t) >= 4)) and t.lstrip("t:") not in alias_lows]
+        strong_terms = [t for t in q_lex if (t.startswith("t:") or (t.isascii() and len(t) >= 4)) and (t[2:] if t.startswith("t:") else t) not in alias_lows]
         if len(strong_terms) >= 2 and all(not self.postings.get(t) for t in strong_terms):
             bgs = [t for t in q_lex if not t.startswith(("u:", "t:")) and not t.isascii() and t not in alias_lows]
             if not bgs or all(len(self.postings.get(b, ())) == 0 for b in bgs):
@@ -964,7 +1015,7 @@ class DualAttentionIndex:
                 continue
             lst, idx = self.by_chat[pi[0]], pi[1]; t0 = lst[idx]["created"]
             for d in (-3, -2, -1, 1, 2, 3):
-                if 0 <= (j := idx + d) < len(lst) and lst[j]["id"] not in exclude_ids and abs(lst[j]["created"] - t0) <= 240.0 and (b := sc * (0.28 / abs(d))) > halo.get(lst[j]["id"], 0.0):
+                if 0 <= (j := idx + d) < len(lst) and not lst[j].get("recalled") and lst[j]["id"] not in exclude_ids and abs(lst[j]["created"] - t0) <= 240.0 and (b := sc * (0.28 / abs(d))) > halo.get(lst[j]["id"], 0.0):
                     halo[lst[j]["id"]] = b
         for mid, hb in halo.items():
             if mid in adj:
@@ -977,25 +1028,25 @@ class DualAttentionIndex:
 
     def search(self, queries: list[str], *, asker_uid: str = "", explicit_uid: str = "", exclude_ids: frozenset[int] = frozenset(), limit: int = 24, offset: int = 0) -> list[tuple[int, float]]:
         ranked, raw_ranked, has_soft_mention = self._score_single(queries, asker_uid=asker_uid, explicit_uid=explicit_uid, exclude_ids=exclude_ids)
-        # Multi-clause round-robin: prevents compound questions from starving clause 2/3/4
-        clauses = _split_query_clauses(queries[0]) if (len(queries) == 1 and offset == 0) else []
+        # Multi-clause round-robin: consistent across pages (Fix M14: paginate AFTER unified ranking!)
+        clauses = _split_query_clauses(queries[0]) if len(queries) == 1 else []
         if clauses:
             whole_subj = self.resolve_subjects(queries[0], asker_uid=asker_uid)
             inh_hard = self._expand_uids({explicit_uid.strip()}) if explicit_uid.strip() else set(whole_subj["hard_uids"])
             inh_ment = set(whole_subj["mention_uids"])
             buckets: list[list[tuple[int, float]]] = []
+            need = max(16, offset + limit)
             for cl in clauses:
                 cl_r, cl_raw, cl_soft = self._score_single([cl], asker_uid=asker_uid, explicit_uid=explicit_uid, exclude_ids=exclude_ids, inherited_hard_uids=inh_hard or None, inherited_mention_uids=inh_ment or None)
                 if cl_r:
-                    # Inject top-2 raw-BM25 hits of this clause for concept-swap / wrong-speaker protection
                     if cl_soft and cl_raw:
                         top_cl = {m for m, _ in cl_r[:2]}
                         raw_ins = [pair for pair in cl_raw[:2] if pair[0] not in top_cl]
                         if raw_ins:
                             cl_r = [cl_r[0], *raw_ins, *cl_r[1:]]
-                    buckets.append(cl_r[: max(10, limit)])
+                    buckets.append(cl_r[:need])
             if ranked:
-                buckets.append(ranked[: max(16, limit)])
+                buckets.append(ranked[:need])
             if buckets:
                 merged: list[tuple[int, float]] = []
                 seen_m: set[int] = set()
@@ -1009,8 +1060,8 @@ class DualAttentionIndex:
                     if len(merged) >= offset + limit:
                         break
                 return merged[offset : offset + limit]
-        # Single-clause concept-swap protection: reserve top raw un-boosted BM25 hits when mention_uids/inline_uid may be a wrong-speaker trap
-        if has_soft_mention and offset == 0 and raw_ranked:
+        # Single-clause concept-swap protection: consistent across pages
+        if has_soft_mention and raw_ranked:
             top_raw_sc = raw_ranked[0][1]
             top_ids = {m for m, _ in ranked[:6]}
             inject = [(m, sc) for m, sc in raw_ranked[:5] if m not in top_ids and sc >= top_raw_sc * 0.55][:3]
@@ -1058,7 +1109,7 @@ class DualAttentionIndex:
             uid = str(m["uid"])
             uid_freq[uid] += 1
             cu = self._canon_uid(uid)
-            dn = clean_display_name(m.get("name") or "") or uid
+            dn = _safe_display_label(m.get("name") or "") or uid
             uid_to_full[uid] = dn
             if len(self.alias_to_uids.get(dn.lower(), ())) > 1:
                 full_colliding.add(uid)
@@ -1124,7 +1175,7 @@ class DualAttentionIndex:
                 last_hm = ""
 
             is_bot = m.get("role") == "assistant"
-            raw_txt = _INVISIBLE_RE.sub("", str(m.get("text") or "")).replace("\r", "").replace("\n", " / ").strip()
+            raw_txt = _escape_user_body(_INVISIBLE_RE.sub("", str(m.get("text") or "")).replace("\r", "").replace("\n", " / ").strip())
             tlist, body = extract_lead_mentions(raw_txt) if (not is_bot and raw_txt) else ([], raw_txt)
             msum = _INVISIBLE_RE.sub("", str(m.get("media_summary") or "")).replace("\r", "").replace("\n", " ").strip()
             if msum and msum[:16] not in body:
@@ -1146,7 +1197,7 @@ class DualAttentionIndex:
 
             # Build speaker label (hoisted >=2x speakers use short form; single-occurrence & colliding retain inline (u:UID); assistant always (@bot)!)
             if is_bot:
-                spk_lbl = f"{clean_display_name(m.get('name') or '') or 'Bot'}(@bot)"
+                spk_lbl = f"{_safe_display_label(m.get('name') or '') or 'Bot'}(@bot)"
             else:
                 uid = str(m["uid"])
                 if uid in dict_uids:
@@ -1159,34 +1210,35 @@ class DualAttentionIndex:
             if tlist:
                 t_lbls = []
                 for tnm, tuid in tlist[:2]:
-                    t_disp = (tnm[:6] if tnm else tuid)
+                    t_disp = (_safe_display_label(tnm)[:6] if tnm else tuid)
                     if tuid:
                         t_lbls.append(f"{t_disp}(u:{tuid})" if len(disp_to_uids.get(t_disp.lower(), ())) > 1 else t_disp)
                     elif t_disp:
                         t_lbls.append(t_disp)
                 if t_lbls:
                     tags_parts.append("→" + ",".join(t_lbls))
-            if (rp := _INVISIBLE_RE.sub("", str(m.get("reply_preview") or "")).replace("\r", "").replace("\n", " ").strip()):
+            if (rp := _escape_user_body(_INVISIBLE_RE.sub("", str(m.get("reply_preview") or "")).replace("\r", "").replace("\n", " ").strip())):
                 rmid = self.ext_to_mid.get((m["orig_chat"], m.get("reply_to_ext_id") or "")) if m.get("reply_to_ext_id") else None
                 tags_parts.append(f"回复 m:{rmid}:{rp[:24]}" if rmid else f"回复:{rp[:28]}")
             tag_str = f"[{' '.join(tags_parts)}]" if tags_parts else ""
 
-            # Same-minute time elision (ALWAYS show @HH:MM on minute change or protected hit!)
+            # Same-minute time elision (Fix M10: NEVER fold across minute boundary so every @HH:MM is 100% exact!)
             show_hm = (hm != last_hm) or is_prot
             last_hm = hm
 
-            # Check if we can fold into previous burst line (same speaker, <=30s, no reply/mention tags, <=4 segs;
-            # allow crossing a minute boundary inside <=30s ONLY if current line isn't a protected timestamp hit)
+            # Fold same-speaker <=30s burst strictly within the SAME minute (and never if body contains "| m:")
             can_fold = (
                 prev_fold is not None
                 and not is_bot
                 and not tag_str
                 and not prev_fold["has_tag"]
                 and prev_fold["uid"] == m["uid"]
-                and (prev_fold["hm"] == hm or (not is_prot and (float(m["created"]) - prev_fold["last_ts"]) <= 25.0))
+                and prev_fold["hm"] == hm
                 and (float(m["created"]) - prev_fold["last_ts"]) <= 30.0
                 and len(prev_fold["segs"]) < 4
                 and len(body) <= 80
+                and "| m:" not in body
+                and "| m:" not in prev_fold["segs"][-1]
             )
             if can_fold:
                 assert prev_fold is not None
@@ -1540,9 +1592,14 @@ class DualAttentionIndex:
                     pm = now_dt.replace(day=1) - timedelta(days=1); yms.append((pm.year, pm.month, ""))
                 elif re.search(r"这个月|本月", q): yms.append((now_dt.year, now_dt.month, ""))
                 else:
-                    for ms, qual in re.findall(r"(?<!\d)(\d{1,2})\s*月(?:份)?(?:\s*(初|上旬|中旬|下旬|底))?(?!\s*\d)", q):
+                    # Fix M11: honor explicit year ("2023年5月") BEFORE bare month ("5月")
+                    for ys, ms, qual in re.findall(r"(20\d{2})\s*年\s*(\d{1,2})\s*月(?:份)?(?:\s*(初|上旬|中旬|下旬|底))?(?!\s*\d)", q):
                         if 1 <= (mi := int(ms)) <= 12:
-                            yr = now_dt.year if mi <= now_dt.month else (now_dt.year - 1); yms.append((yr, mi, qual or ""))
+                            yms.append((int(ys), mi, qual or ""))
+                    if not yms:
+                        for ms, qual in re.findall(r"(?<!\d)(\d{1,2})\s*月(?:份)?(?:\s*(初|上旬|中旬|下旬|底))?(?!\s*\d)", q):
+                            if 1 <= (mi := int(ms)) <= 12:
+                                yr = now_dt.year if mi <= now_dt.month else (now_dt.year - 1); yms.append((yr, mi, qual or ""))
         if not ymds and not mmdds and not yms: return []
         target_hms = [(int(hh), int(mm)) for hh, mm in _TIME_HM_RE.findall(q)]
         period = "all" if target_hms else ("night_early" if re.search(r"凌晨|半夜|深夜", q) else ("morning" if re.search(r"早上|上午|清晨", q) else ("noon" if re.search(r"中午|午后", q) else ("afternoon" if "下午" in q else ("evening" if re.search(r"晚上|傍晚|夜里|夜间|昨晚", q) else "all")))))
@@ -1616,7 +1673,8 @@ class DualAttentionIndex:
             dt = datetime.fromtimestamp(m["created"], TZ_CN)
             by_day[(dt.year, dt.month, dt.day)].append(m)
         if len(by_day) >= 2:
-            per_day = max(20, 110 // len(by_day))
+            # Fix M12: balanced per-day allocation across the entire month (avoid days 1-6 consuming all 120 slots!)
+            per_day = max(2, 120 // len(by_day))
             out_ids: list[int] = []
             for dkey in sorted(by_day):
                 out_ids.extend(_pick_day(by_day[dkey], per_day))
@@ -1630,17 +1688,21 @@ class DualAttentionIndex:
         m_md = None if (m_ymd or m_ym) else (_DATE_MD_RE.search(ds) or re.match(r"^(\d{1,2})[-/.](\d{1,2})$", ds))
         uid_set = self._expand_uids({uid.strip()}) if uid.strip() else set()
         filtered = [m for m in pool if not m.get("recalled") and (dt := datetime.fromtimestamp(m["created"], TZ_CN)) and self._match_period(dt, period) and (not m_ymd or (dt.year, dt.month, dt.day) == (int(m_ymd[1]), int(m_ymd[2]), int(m_ymd[3]))) and (not m_ym or (dt.year, dt.month) == (int(m_ym[1]), int(m_ym[2]))) and (not m_md or (dt.month, dt.day) == (int(m_md[1]), int(m_md[2])))]
-        if uid_set and (uf := [m for m in filtered if m["uid"] in uid_set]): filtered = uf
+        # Fix M13: strictly filter by requested uid — NEVER silently return other speakers under `u:<uid>` header!
+        if uid_set:
+            filtered = [m for m in filtered if m["uid"] in uid_set]
+            if not filtered:
+                return "", {}, 0, set()
         ordered = filtered if position == "earliest" else list(reversed(filtered))
         if offset > 0: ordered = ordered[offset:]
         return self._pack_slice(ordered, f"【时间线片段 {ds or position}{f' u:{uid.strip()}' if uid.strip() else ''}】", budget=budget, seen=already_visible or set(), sort_chronological=True)
 
 
 def _publish_base(key: tuple[Any, ...], idx: DualAttentionIndex) -> DualAttentionIndex:
-    """Publish base index, ALWAYS overwriting stale entry when last_msg_id advances or full rebuild (M-P0-1)."""
+    """Publish base index, rejecting stale concurrent rebuilds with older content_rev or last_msg_id (Fix H4)."""
     with _CACHE_LOCK:
         ex = _BASE_INDEX_CACHE.get(key)
-        if ex is None or idx.last_msg_id > ex.last_msg_id or idx.delta_count == 0:
+        if ex is None or (idx.content_rev, idx.last_msg_id) > (ex.content_rev, ex.last_msg_id) or (idx.content_rev == ex.content_rev and idx.last_msg_id == ex.last_msg_id and idx.delta_count == 0):
             _BASE_INDEX_CACHE[key] = idx; _BASE_INDEX_CACHE.move_to_end(key)
             while len(_BASE_INDEX_CACHE) > _MAX_BASE_CACHE:
                 _BASE_INDEX_CACHE.popitem(last=False)
@@ -1657,17 +1719,20 @@ def _alias_sig(extra_aliases: Mapping[str, Sequence[str]] | None, uid_to_canon: 
 def get_or_load_index(store: MemoryStore, chat: str, *, cross_chat: bool = False, identity_rev: int = 0, extra_aliases: Mapping[str, Sequence[str]] | None = None, uid_to_canon: Mapping[str, str] | None = None, disk_cache: bool = True) -> tuple[DualAttentionIndex, float]:
     t0, scope = time.perf_counter(), (f"{chat}::all_chats" if cross_chat else chat)
     rev, ccnt, max_id, zcnt = store.all_chats_version(chat) if cross_chat else (lambda v: (v[0], 1, v[1], v[2]))(store.snapshot_version(chat))
+    crev = store.content_rev()
     asig = _alias_sig(extra_aliases, uid_to_canon)
-    bkey = (store.db_key, scope, rev, ccnt, int(identity_rev), asig)
+    bkey = (store.db_key, scope, rev, crev, ccnt, int(identity_rev), asig)
     with _CACHE_LOCK:
         if (cached := _BASE_INDEX_CACHE.get(bkey)) is not None:
             _BASE_INDEX_CACHE.move_to_end(bkey)
     if cached is not None:
-        if cached.last_msg_id == max_id and cached.zone_count == zcnt:
+        if cached.last_msg_id == max_id and cached.zone_count == zcnt and cached.content_rev == crev:
             return cached, (time.perf_counter() - t0) * 1000.0
-        if max_id > cached.last_msg_id and zcnt == cached.zone_count:
+        if max_id > cached.last_msg_id and zcnt == cached.zone_count and cached.content_rev == crev:
             new_msgs, zstates = store.fetch_messages_after(chat, cached.last_msg_id, is_cross_chat=cross_chat)
             if (forked := cached.fork_with_delta(new_msgs, zones_meta=zstates)) is not None:
                 return _publish_base(bkey, forked), (time.perf_counter() - t0) * 1000.0
-    built = DualAttentionIndex.from_snapshot(store.db_key, store.snapshot_all_chats(chat) if cross_chat else store.snapshot(chat), extra_aliases=extra_aliases, uid_to_canon=uid_to_canon, disk_cache=disk_cache)
-    return _publish_base((store.db_key, built.scope, built.revision, built.chat_count, int(identity_rev), asig), built), (time.perf_counter() - t0) * 1000.0
+    hmac_key = store.sidecar_hmac_key() if disk_cache else b""
+    snap = store.snapshot_all_chats(chat) if cross_chat else store.snapshot(chat)
+    built = DualAttentionIndex.from_snapshot(store.db_key, snap, extra_aliases=extra_aliases, uid_to_canon=uid_to_canon, disk_cache=disk_cache, hmac_key=hmac_key)
+    return _publish_base((store.db_key, built.scope, built.revision, built.content_rev, built.chat_count, int(identity_rev), asig), built), (time.perf_counter() - t0) * 1000.0
