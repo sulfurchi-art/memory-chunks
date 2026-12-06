@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memory-chunks"
+version = "0.1.0"
+description = "Zero-dependency Dual-Attention chat memory engine with lossless MemPack compression, L0 solid disk cache, and verbatim evidence verification."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+    { name = "sulfurchi-art" },
+]
+keywords = [
+    "memory",
+    "llm",
+    "rag",
+    "chat-memory",
+    "dual-attention",
+    "mempack",
+    "sqlite",
+    "bm25",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Database",
+]
+dependencies = []
+
+[project.optional-dependencies]
+zstd = ["zstandard>=0.22"]
+dev = ["pytest>=7.4", "build>=1.0"]
+
+[project.scripts]
+memory-chunks-mcp = "memory_chunks.mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/sulfurchi-art/memory-chunks"
+Repository = "https://github.com/sulfurchi-art/memory-chunks"
+Issues = "https://github.com/sulfurchi-art/memory-chunks/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

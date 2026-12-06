@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Databases, caches & sidecars (NEVER commit real chat DBs!)
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.zonepack*
+
+# Secrets & environment
+.env
+.env.*
+*.key
+*.pem
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
