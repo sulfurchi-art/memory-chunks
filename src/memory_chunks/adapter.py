@@ -69,7 +69,7 @@ class DualAttentionMemoryBackend:
             memory=MemoryCfg(enabled=True, db_path=str(self.db_path), cross_chat_read_allowlist=norm_allow, hot_budget=hot_budget, cold_initial_budget=cold_initial_budget, cold_total_budget=cold_total_budget, max_recall_rounds=max_recall_rounds, fast_first=bool(fast_first), smart_gate=bool(smart_gate), mempack=bool(mempack), disk_cache=bool(disk_cache), kb_enabled=kb_enabled, kb_max_blocks=kb_max_blocks, history_window=history_window, owner_uids=norm_owners),
         )
         self.store = MemoryStore(self.db_path)
-        self.identity_store = IdentityStore(self.identity_db_path, bot_ids=[b for b in (bot_qq, "noreply_bot", "bot:tangent", "bot:noreply") if b])
+        self.identity_store = IdentityStore(self.identity_db_path, bot_ids=[b for b in (bot_qq, "bot:assistant", "assistant_bot") if b])
         self.service = MemoryService(self.store, self.v2_config, router=router, cross_chat_read_allowlist=norm_allow, owner_uids=norm_owners, identity_store=self.identity_store, room_index=room_index)
 
     def set_llm_call(self, llm_call: LLMCallFn | None) -> None:
@@ -84,6 +84,7 @@ class DualAttentionMemoryBackend:
         self, query: str, asker_uid: str = "", asker_name: str = "", room_id: str = "",
         exclude_ids: frozenset[int] | Sequence[int] = frozenset(), refresh: bool = False,
         *, orig_query: str = "", session: RecallSession | None = None, llm_call: LLMCallFn | None = None,
+        fast_first: bool | None = None, smart_gate: bool | None = None,
     ) -> dict[str, Any]:
         """Run multi-round verified Dual-Attention recall with strict evidence verification."""
         chat = _norm_room_id(room_id)
@@ -100,6 +101,7 @@ class DualAttentionMemoryBackend:
             chat, eff_q, asker_uid=canon_uid, asker_name=str(asker_name or "").strip(),
             search_hint=hint, exclude_ids=frozenset(int(i) for i in exclude_ids),
             refresh=bool(refresh), session=session, llm_call=llm_call or self._llm_call,
+            fast_first=fast_first, smart_gate=smart_gate,
         )
         text = render_recall(res) or res.answer or "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
         return {

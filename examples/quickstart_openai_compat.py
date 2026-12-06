@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 
@@ -17,6 +18,8 @@ from memory_chunks import MemoryChunks
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     api_key = (
         os.environ.get("MEMORY_CHUNKS_API_KEY")
         or os.environ.get("DEEPSEEK_API_KEY")

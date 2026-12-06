@@ -89,43 +89,52 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _require_str(args: dict[str, Any], key: str) -> str:
+    val = str(args.get(key) or "").strip()
+    if not val:
+        raise ValueError(f"Missing required argument: {key!r}")
+    return val
+
+
 def handle_tool_call(engine: MemoryChunks, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object")
     if name == "ingest_message":
         mid = engine.ingest(
-            args["chat_id"],
-            uid=args["uid"],
-            name=args["name"],
-            text=args["text"],
+            _require_str(args, "chat_id"),
+            uid=_require_str(args, "uid"),
+            name=_require_str(args, "name"),
+            text=_require_str(args, "text"),
             message_id=args.get("message_id"),
-            role=args.get("role", "user"),
-            reply_to_id=args.get("reply_to_id", ""),
-            reply_preview=args.get("reply_preview", ""),
-            media_summary=args.get("media_summary", ""),
+            role=str(args.get("role") or "user"),
+            reply_to_id=str(args.get("reply_to_id") or ""),
+            reply_preview=str(args.get("reply_preview") or ""),
+            media_summary=str(args.get("media_summary") or ""),
         )
         return {"ok": True, "msg_id": mid}
     if name == "search_memory":
+        budget = max(120, min(16000, int(args.get("budget") or 2400)))
         return engine.pack_context(
-            args["chat_id"],
-            args["query"],
-            budget=int(args.get("budget", 2400)),
-            asker_uid=str(args.get("asker_uid", "")),
+            _require_str(args, "chat_id"),
+            _require_str(args, "query"),
+            budget=budget,
+            asker_uid=str(args.get("asker_uid") or ""),
             use_mempack=bool(args.get("use_mempack", True)),
         )
     if name == "recall_memory":
-        return asyncio.run(
-            engine.recall(
-                args["chat_id"],
-                args["query"],
-                asker_uid=str(args.get("asker_uid", "")),
-                asker_name=str(args.get("asker_name", "")),
-            )
+        return engine.recall_sync(
+            _require_str(args, "chat_id"),
+            _require_str(args, "query"),
+            asker_uid=str(args.get("asker_uid") or ""),
+            asker_name=str(args.get("asker_name") or ""),
         )
     if name == "backfill_media_summary":
+        raw_mid = args.get("msg_id")
         updated = engine.backfill_media_summary(
-            args["chat_id"],
-            args["summary"],
-            message_id=str(args.get("message_id", "")),
-            msg_id=args.get("msg_id"),
+            _require_str(args, "chat_id"),
+            _require_str(args, "summary"),
+            message_id=str(args.get("message_id") or ""),
+            msg_id=int(raw_mid) if raw_mid is not None else None,
         )
         return {"ok": True, "updated": updated}
     raise ValueError(f"Unknown tool: {name}")
@@ -133,9 +142,9 @@ def handle_tool_call(engine: MemoryChunks, name: str, args: dict[str, Any]) -> d
 
 def dispatch_rpc(engine: MemoryChunks, req: dict[str, Any]) -> dict[str, Any] | None:
     req_id = req.get("id")
-    method = req.get("method", "")
+    method = str(req.get("method") or "")
     params = req.get("params") or {}
-    if method == "notifications/initialized":
+    if method.startswith("notifications/"):
         return None
     if method == "initialize":
         return {
@@ -195,14 +204,27 @@ def main(argv: list[str] | None = None) -> None:
         mempack=not ns.no_mempack,
         disk_cache=not ns.no_disk_cache,
     )
+    # Ensure UTF-8 stdio on Windows (prevents cp1252/gbk crashes on CJK & emoji JSON-RPC!)
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    max_line_bytes = 2 * 1024 * 1024
     try:
         for line in sys.stdin:
+            if len(line) > max_line_bytes:
+                continue
             line = line.strip()
             if not line:
                 continue
             try:
                 req = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(req, dict):
                 continue
             resp = dispatch_rpc(engine, req)
             if resp is not None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import time
 import uuid
@@ -36,6 +37,7 @@ class MemoryChunks:
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
+        extra_headers: dict[str, str] | None = None,
         mempack: bool = True,
         disk_cache: bool = True,
         fast_first: bool = True,
@@ -56,6 +58,7 @@ class MemoryChunks:
                 api_key=api_key,
                 base_url=base_url,
                 model=model,
+                extra_headers=extra_headers,
             )
             llm_call = self.provider
 
@@ -272,9 +275,6 @@ class MemoryChunks:
             )
         ff = self.fast_first if fast_first is None else bool(fast_first)
         sg = self.smart_gate if smart_gate is None else bool(smart_gate)
-        # Propagate Smart Gate preferences into MemoryCfg cleanly
-        self.backend.service.mcfg.fast_first = ff
-        self.backend.service.mcfg.smart_gate = sg
         return await self.backend.recall_conversation_memory(
             query,
             asker_uid,
@@ -283,6 +283,8 @@ class MemoryChunks:
             llm_call=fn,
             session=session,
             refresh=refresh,
+            fast_first=ff,
+            smart_gate=sg,
         )
 
     def recall_sync(
@@ -295,19 +297,31 @@ class MemoryChunks:
         llm_call: LLMCallFn | None = None,
         session: RecallSession | None = None,
         refresh: bool = False,
+        fast_first: bool | None = None,
+        smart_gate: bool | None = None,
     ) -> dict[str, Any]:
-        """Synchronous convenience wrapper around `await recall(...)`."""
-        return asyncio.run(
-            self.recall(
-                chat_id,
-                query,
-                asker_uid=asker_uid,
-                asker_name=asker_name,
-                llm_call=llm_call,
-                session=session,
-                refresh=refresh,
+        """Synchronous convenience wrapper around `await recall(...)` (safe even inside running event loops)."""
+        def _run() -> dict[str, Any]:
+            return asyncio.run(
+                self.recall(
+                    chat_id,
+                    query,
+                    asker_uid=asker_uid,
+                    asker_name=asker_name,
+                    llm_call=llm_call,
+                    session=session,
+                    refresh=refresh,
+                    fast_first=fast_first,
+                    smart_gate=smart_gate,
+                )
             )
-        )
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return _run()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_run).result()
 
     def stats(self) -> dict[str, Any]:
         st = self.backend.stats()

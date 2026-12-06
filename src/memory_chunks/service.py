@@ -405,14 +405,16 @@ class MemoryService:
         resp = await self.router.complete(LLMRequest(messages=[LLMMessage(role="user", content=user_prompt)], system=sys_prompt, stage=stage, thinking_tier=eff_tier or None, max_output_tokens=4096, stream=False, response_mime_type="application/json", metadata={"chat": chat, "cross_chat": cross}))
         return str(resp.text or "")
 
-    async def query_memory(self, chat: str, query: str, *, asker_uid: str = "", asker_name: str = "", search_hint: str = "", exclude_ids: frozenset[int] = frozenset(), refresh: bool = False, session: RecallSession | None = None, llm_call: LLMCallFn | None = None) -> RecallResult:
+    async def query_memory(self, chat: str, query: str, *, asker_uid: str = "", asker_name: str = "", search_hint: str = "", exclude_ids: frozenset[int] = frozenset(), refresh: bool = False, session: RecallSession | None = None, llm_call: LLMCallFn | None = None, fast_first: bool | None = None, smart_gate: bool | None = None) -> RecallResult:
         """Run dual-attention recall with 1x graceful Conflict retry & session cache (Fix M-P1-7, M-P2-12)."""
         cross, (pid, tier) = self.can_cross_chat(chat), self.resolved_query_stage()
-        skey = (chat, cross, asker_uid.strip(), query.strip(), search_hint.strip(), pid, tier, bool(self.mcfg.fast_first), bool(self.mcfg.smart_gate), bool(self.mcfg.mempack))
+        eff_ff = bool(self.mcfg.fast_first) if fast_first is None else bool(fast_first)
+        eff_sg = bool(self.mcfg.smart_gate) if smart_gate is None else bool(smart_gate)
+        skey = (chat, cross, asker_uid.strip(), query.strip(), search_hint.strip(), pid, tier, eff_ff, eff_sg, bool(self.mcfg.mempack))
         if session is not None and not refresh and (hit := session.get(skey)) is not None: return hit
         if llm_call is not None:
             caller: LLMCallFn = llm_call
-        elif self.mcfg.fast_first:
+        elif eff_ff:
             round_box = [0]
             async def _fast_first_call(s: str, u: str, *, tier_hint: str | None = None) -> str:
                 round_box[0] += 1
@@ -430,7 +432,7 @@ class MemoryService:
                 v0 = self.prefetch_version_key(chat)
                 aliases, u2c = self._identity_alias_maps()
                 idx, idx_ms = await asyncio.to_thread(get_or_load_index, self.store, chat, cross_chat=cross, identity_rev=self.identity_revision(), extra_aliases=aliases or None, uid_to_canon=u2c or None, disk_cache=bool(self.mcfg.disk_cache))
-                res = await self.reader.read(idx, query, caller, asker_uid=asker_uid, asker_name=asker_name, search_hint=search_hint, exclude_ids=exclude_ids, index_ms=idx_ms, fast_first=bool(self.mcfg.fast_first), smart_gate=bool(self.mcfg.smart_gate), use_mempack=bool(self.mcfg.mempack))
+                res = await self.reader.read(idx, query, caller, asker_uid=asker_uid, asker_name=asker_name, search_hint=search_hint, exclude_ids=exclude_ids, index_ms=idx_ms, fast_first=eff_ff, smart_gate=eff_sg, use_mempack=bool(self.mcfg.mempack))
                 if self.prefetch_version_key(chat) != v0 and attempt == 0: raise Conflict("memory revision changed during recall")
                 if res.used_zones: await asyncio.to_thread(self.store.record_zone_reads, res.used_zones)
                 if session is not None: session.put(skey, res)
@@ -478,7 +480,7 @@ class MemoryService:
         if ctx.message.plain_text:
             await asyncio.to_thread(self.store.record, chat, ctx.message.id, ctx.sender.qq_uid or ctx.sender.id, ctx.sender.name or ctx.sender.id, ctx.message.plain_text, role="user", created=ctx.message.timestamp or None, chat_name=ctx.room.name, source_channel=ctx.message.platform or "legacy", alt_external_id=str(ctx.message.extra.get("napcat_external_id") or ""))
         if ctx.status == "completed" and ctx.final_text.strip() and not _CRASH_FALLBACK_TEXT_RE.search(ctx.final_text):
-            await asyncio.to_thread(self.store.record, chat, f"assistant:{ctx.message.id}", "bot:tangent", (self.config.bot_name if self.config else "Tangent"), ctx.final_text.strip(), role="assistant", chat_name=ctx.room.name)
+            await asyncio.to_thread(self.store.record, chat, f"assistant:{ctx.message.id}", "bot:assistant", (self.config.bot_name if self.config else "Assistant"), ctx.final_text.strip(), role="assistant", chat_name=ctx.room.name)
 
     def stats(self) -> dict[str, Any]:
         counts: dict[str, int] = {}

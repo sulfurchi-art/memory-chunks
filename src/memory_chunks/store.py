@@ -102,19 +102,31 @@ class MemoryStore:
 
     @contextmanager
     def db(self, write: bool = False):
-        if write: self._write_lock.acquire()
-        conn = sqlite3.connect(str(self.path), timeout=15.0, isolation_level=None); conn.row_factory = sqlite3.Row
+        if write:
+            self._write_lock.acquire()
+        conn: sqlite3.Connection | None = None
         try:
-            conn.execute("PRAGMA busy_timeout=5000"); conn.execute("PRAGMA foreign_keys=ON")
-            if write: conn.execute("BEGIN IMMEDIATE")
+            conn = sqlite3.connect(str(self.path), timeout=15.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA foreign_keys=ON")
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
             yield conn
-            if write and conn.in_transaction: conn.execute("COMMIT")
-        except Exception:
-            if write and conn.in_transaction: conn.execute("ROLLBACK")
+            if write and conn.in_transaction:
+                conn.execute("COMMIT")
+        except BaseException:
+            if write and conn is not None and conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             raise
         finally:
-            conn.close()
-            if write: self._write_lock.release()
+            if conn is not None:
+                conn.close()
+            if write:
+                self._write_lock.release()
 
     def _is_frozen_tx(self, db: sqlite3.Connection) -> bool:
         r = db.execute("SELECT value FROM store_meta WHERE key='blocks_frozen'").fetchone()
@@ -184,7 +196,9 @@ class MemoryStore:
     def record(self, chat: str, external_id: str, uid: str, name: str, text: str, *, role: str = "user", created: float | None = None, chat_name: str = "", source_channel: str = "legacy", msg_type: str = "text", sender_card: str = "", sender_role: str = "member", reply_to_ext_id: str = "", reply_preview: str = "", mentions: list[str] | None = None, media_refs: list[dict[str, Any]] | None = None, alt_external_id: str = "", extra: dict[str, Any] | None = None) -> int | None:
         if self.is_frozen():
             return None
-        norm, ext, ts = chat_id(chat), str(external_id or "").strip() or f"auto:{uuid.uuid4().hex}", (float(created) if created is not None else time.time())
+        raw_ts = float(created) if created is not None else time.time()
+        ts = raw_ts if (math.isfinite(raw_ts) and 0.0 <= raw_ts <= 32503680000.0) else time.time()
+        norm, ext = chat_id(chat), str(external_id or "").strip() or f"auto:{uuid.uuid4().hex}"
         with self.db(write=True) as db:
             if self._is_frozen_tx(db):
                 return None

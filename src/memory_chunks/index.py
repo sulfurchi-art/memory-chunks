@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, timedelta, timezone
-import marshal, math, os, re, time, zlib
+import hashlib, marshal, math, os, re, threading, time, zlib
 from pathlib import Path
 from threading import Lock
 from typing import Any, Mapping, Sequence
@@ -89,23 +89,49 @@ def _sidecar_path(db_key: str) -> Path | None:
     return p.with_name(f"{p.name}.zonepack.v46")
 
 
+_MAX_SIDECAR_COMPRESSED = 64 * 1024 * 1024
+_MAX_SIDECAR_RAW = 128 * 1024 * 1024
+_SIDECAR_MAGIC = b"MC46"
+
+
+def _media_summary_digest(zmsgs: Sequence[dict[str, Any]]) -> int:
+    crc = 0
+    for m in zmsgs:
+        if (ms := m.get("media_summary")):
+            crc = zlib.crc32(f"{m['id']}:{ms}\n".encode("utf-8"), crc)
+    return crc
+
+
 def _load_disk_solid_cache(db_key: str) -> dict[str, Any]:
     sp = _sidecar_path(db_key)
-    if sp is None or not sp.is_file():
+    if sp is None or sp.is_symlink() or not sp.is_file():
         return {}
     try:
-        mtime = sp.stat().st_mtime
+        st = sp.stat()
+        if st.st_size < 37 or st.st_size > _MAX_SIDECAR_COMPRESSED:
+            return {}
+        mtime = st.st_mtime
         with _CACHE_LOCK:
             if (hit := _DISK_CACHE_MEM.get(db_key)) is not None and hit[0] == mtime:
                 return hit[1]
         blob = sp.read_bytes()
-        if blob.startswith(b"ZSTD"):
+        if len(blob) < 37 or not blob.startswith(_SIDECAR_MAGIC):
+            return {}
+        codec = blob[4:5]
+        expected_sha = blob[5:37]
+        comp = blob[37:]
+        if codec == b"Z":
             if _zstd is None:
                 return {}
-            raw = _zstd.ZstdDecompressor().decompress(blob[4:])
-        elif blob.startswith(b"ZLIB"):
-            raw = zlib.decompress(blob[4:])
+            raw = _zstd.ZstdDecompressor().decompress(comp, max_output_size=_MAX_SIDECAR_RAW)
+        elif codec == b"L":
+            dec = zlib.decompressobj()
+            raw = dec.decompress(comp, _MAX_SIDECAR_RAW + 1)
+            if len(raw) > _MAX_SIDECAR_RAW or not dec.eof:
+                return {}
         else:
+            return {}
+        if hashlib.sha256(raw).digest() != expected_sha:
             return {}
         payload = marshal.loads(raw)
         if not isinstance(payload, dict) or payload.get("ver") != _DISK_CACHE_CODEC_VER:
@@ -120,22 +146,29 @@ def _load_disk_solid_cache(db_key: str) -> dict[str, Any]:
 
 def _save_disk_solid_cache(db_key: str, solids: dict[str, Any]) -> None:
     sp = _sidecar_path(db_key)
-    if sp is None or not solids:
+    if sp is None or sp.is_symlink() or not solids:
         return
+    tmp = sp.with_name(f"{sp.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         raw = marshal.dumps({"ver": _DISK_CACHE_CODEC_VER, "solids": solids}, 4)
+        if len(raw) > _MAX_SIDECAR_RAW:
+            return
+        digest = hashlib.sha256(raw).digest()
         if _zstd is not None:
-            blob = b"ZSTD" + _zstd.ZstdCompressor(level=1).compress(raw)
+            blob = _SIDECAR_MAGIC + b"Z" + digest + _zstd.ZstdCompressor(level=1).compress(raw)
         else:
-            blob = b"ZLIB" + zlib.compress(raw, level=1)
-        tmp = sp.with_name(f"{sp.name}.{os.getpid()}.tmp")
+            blob = _SIDECAR_MAGIC + b"L" + digest + zlib.compress(raw, level=1)
         tmp.write_bytes(blob)
         os.replace(tmp, sp)
         mtime = sp.stat().st_mtime
         with _CACHE_LOCK:
             _DISK_CACHE_MEM[db_key] = (mtime, dict(solids))
     except Exception:
-        pass
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
 _PERIOD_RANGES: dict[str, tuple[int, int]] = {"night_early": (0, 6), "morning": (6, 12), "noon": (11, 14), "afternoon": (12, 19), "evening": (18, 24)}
 _PROFILE_CUE_RE = re.compile(r"大学|学院|专业|学校|本科|考研|住在|校区|工作|公司|老家|来自|我在|我是|我家|叫我|外号|群主|朋友|电脑|显卡|手机|高中|大一|大二|大三|大四|宿舍|寝室|住校|岁")
 _CLAUSE_SPLIT_RE = re.compile(r"[？?；;。]+|(?:\s*(?:另外|同时|以及|而且|并且|还有|此外|而(?=\s*[\u4e00-\u9fffA-Za-z0-9]))\s*)")
@@ -501,7 +534,7 @@ class DualAttentionIndex:
         dormant_zones = [z for z in zones if z.get("state") == "dormant"]
         active_zones = [z for z in zones if z.get("state") != "dormant"]
         dormant_sig = tuple(
-            (z["orig_chat"], int(z["orig_zone"]), int(z["token_limit"]), len(zm), max((m["id"] for m in zm), default=0), sum(len(m.get("media_summary") or "") for m in zm))
+            (z["orig_chat"], int(z["orig_zone"]), int(z["token_limit"]), len(zm), max((m["id"] for m in zm), default=0), _media_summary_digest(zm))
             for z in dormant_zones
             for zm in (by_vno.get(int(z["no"]), []),)
         )

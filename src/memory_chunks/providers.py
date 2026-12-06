@@ -7,11 +7,13 @@ Works out-of-the-box with DeepSeek, OpenAI, OpenRouter, Ollama, vLLM, and any
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 import os
+import time
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 
@@ -43,6 +45,7 @@ class OpenAICompatProvider:
         timeout: float = 60.0,
         max_tokens: int = 2048,
         temperature: float = 0.0,
+        max_retries: int = 2,
         extra_headers: dict[str, str] | None = None,
         send_reasoning_effort: bool = True,
     ) -> None:
@@ -62,6 +65,11 @@ class OpenAICompatProvider:
             or os.environ.get("OPENAI_BASE_URL")
             or "https://api.deepseek.com/v1"
         ).strip().rstrip("/")
+        parsed = urlparse(raw_url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                f"Invalid base_url {raw_url!r}: only http:// and https:// URLs with a valid host are allowed."
+            )
         if raw_url.endswith("/chat/completions"):
             self.endpoint = raw_url
         elif raw_url.endswith("/v1") or "/v1/" in raw_url:
@@ -76,10 +84,14 @@ class OpenAICompatProvider:
         self.timeout = float(timeout)
         self.max_tokens = max(128, int(max_tokens))
         self.temperature = float(temperature)
+        self.max_retries = max(0, min(5, int(max_retries)))
         self.extra_headers = dict(extra_headers or {})
         self._send_effort = bool(send_reasoning_effort)
         self.usage = ProviderUsage()
         self.last_response: dict[str, Any] = {}
+
+    def __repr__(self) -> str:
+        return f"OpenAICompatProvider(endpoint={self.endpoint!r}, model={self.model!r}, api_key='***')"
 
     def _build_payload(
         self,
@@ -100,7 +112,13 @@ class OpenAICompatProvider:
         }
         if include_effort and reasoning_effort:
             eff = str(reasoning_effort).strip().lower()
-            if eff in ("none", "minimal", "low", "medium", "high"):
+            is_deepseek = "deepseek" in self.model.lower() or "deepseek" in self.endpoint.lower()
+            if eff in ("none", "off", "disabled"):
+                if is_deepseek:
+                    payload["thinking"] = {"type": "disabled"}
+                else:
+                    payload["reasoning_effort"] = "none"
+            elif eff in ("minimal", "low", "medium", "high"):
                 payload["reasoning_effort"] = eff
         return payload
 
@@ -108,6 +126,7 @@ class OpenAICompatProvider:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "User-Agent": "memory-chunks/0.1.0",
             **self.extra_headers,
         }
         if self.api_key:
@@ -133,20 +152,34 @@ class OpenAICompatProvider:
             reasoning_effort=reasoning_effort,
             include_effort=include_effort,
         )
-        try:
-            data = self._post_json(payload)
-        except HTTPError as exc:
-            if include_effort and exc.code in (400, 422):
-                self._send_effort = False
-                payload.pop("reasoning_effort", None)
+        data: dict[str, Any] = {}
+        dropped_effort = False
+        for attempt in range(self.max_retries + 2):
+            try:
                 data = self._post_json(payload)
-            else:
+                break
+            except HTTPError as exc:
+                if include_effort and not dropped_effort and exc.code in (400, 422):
+                    self._send_effort = False
+                    include_effort = False
+                    dropped_effort = True
+                    payload.pop("reasoning_effort", None)
+                    payload.pop("thinking", None)
+                    continue
+                if exc.code in (429, 502, 503, 504) and attempt < self.max_retries:
+                    time.sleep(min(4.0, 0.5 * (2 ** attempt)))
+                    continue
                 body = ""
                 try:
                     body = exc.read().decode("utf-8", errors="replace")[:400]
                 except Exception:
                     pass
                 raise RuntimeError(f"LLM HTTP {exc.code} from {self.endpoint}: {body}") from exc
+            except URLError as exc:
+                if attempt < self.max_retries:
+                    time.sleep(min(4.0, 0.5 * (2 ** attempt)))
+                    continue
+                raise RuntimeError(f"LLM network error calling {self.endpoint}: {exc.reason}") from exc
 
         self.last_response = data
         self._record_usage(data.get("usage") or {})

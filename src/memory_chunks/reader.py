@@ -143,6 +143,19 @@ def _validate_evidence(evidence: Any, visible: dict[int, dict[str, Any]], entrie
     return verified, [], ""
 
 
+def _safe_int(val: Any, default: int, *, lo: int = 0, hi: int = 10000) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        m = re.search(r"-?\d+", str(val))
+        if not m:
+            return default
+        n = int(m.group(0))
+    return max(lo, min(hi, n))
+
+
 class DualAttentionReader:
     """Multi-round prefix-first reader over `DualAttentionIndex` with lean budgets (1200/4800/8800)."""
 
@@ -383,15 +396,15 @@ class DualAttentionReader:
                 kind, sb, seen = str(rq.get("kind") or "keyword").strip().lower(), min(rem, 2400), set(visible) | set(exclude_ids)
                 if kind == "neighbor":
                     mm = _REF_MSG_RE.match(str(rq.get("ref") or "").strip())
-                    blk, nv, tu, nz = index.expand_neighbor(int(mm[1]), radius=int(rq.get("radius") or 20), budget=sb, already_visible=seen) if mm else ("", {}, 0, set())
+                    blk, nv, tu, nz = index.expand_neighbor(int(mm[1]), radius=_safe_int(rq.get("radius"), 20, lo=1, hi=80), budget=sb, already_visible=seen) if mm else ("", {}, 0, set())
                 elif kind == "timeline":
-                    blk, nv, tu, nz = index.slice_timeline(date_str=str(rq.get("date") or ""), period=str(rq.get("period") or "all"), position=str(rq.get("position") or "recent"), chat_filter=str(rq.get("chat") or ""), uid=str(rq.get("uid") or ""), offset=max(0, int(rq.get("offset") or 0)), budget=sb, already_visible=seen)
+                    blk, nv, tu, nz = index.slice_timeline(date_str=str(rq.get("date") or ""), period=str(rq.get("period") or "all"), position=str(rq.get("position") or "recent"), chat_filter=str(rq.get("chat") or ""), uid=str(rq.get("uid") or ""), offset=_safe_int(rq.get("offset"), 0, lo=0, hi=50000), budget=sb, already_visible=seen)
                 else:
                     rqs = rq.get("queries") if isinstance(rq.get("queries"), list) else ([rq.get("query")] if rq.get("query") else [])
                     qs = [str(x).strip() for x in rqs if str(x).strip()]
                     fresh = [q for q in qs if strip_query_scaffolds(q).lower() not in used_qs] or qs
                     used_qs.update(strip_query_scaffolds(q).lower() for q in fresh)
-                    hits = [mid for mid, _ in index.search(fresh, asker_uid=asker_uid, explicit_uid=str(rq.get("uid") or ""), exclude_ids=exclude_ids, limit=18, offset=max(0, int(rq.get("offset") or 0)))]
+                    hits = [mid for mid, _ in index.search(fresh, asker_uid=asker_uid, explicit_uid=str(rq.get("uid") or ""), exclude_ids=exclude_ids, limit=18, offset=_safe_int(rq.get("offset"), 0, lo=0, hi=50000))]
                     blk, nv, tu, nz = index.pack_chapters(hits, budget=sb, already_visible=seen, use_mempack=use_mempack) if hits else ("", {}, 0, set())
                     if not blk and fresh:
                         zero_hit_notes.append("/".join(fresh[:4]))

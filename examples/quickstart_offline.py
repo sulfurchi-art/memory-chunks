@@ -10,6 +10,7 @@ Demonstrates:
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import tempfile
 import time
 
@@ -17,6 +18,8 @@ from memory_chunks import MemoryChunks
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "demo.sqlite3"
         t0 = time.time() - 3600
@@ -32,12 +35,13 @@ def main() -> None:
             mem.ingest(room, uid="10001", name="Alice", text="Went with RTX 4080 Super", created_at=t0 + 6)
             mem.ingest(room, uid="10001", name="Alice", text="Paid 7800 RMB total", created_at=t0 + 12)
 
-            # 3. Leading @mention directed interaction
-            m_at = mem.ingest(
+            # 3. Leading @mention directed interaction + explicit reply_to_id chain
+            mem.ingest(
                 room,
                 uid="10002",
                 name="Bob",
                 text="@Alice(10001) Let's grab dinner at Bistro 67 tonight!",
+                message_id="msg_dinner_01",
                 created_at=t0 + 60,
             )
             mem.ingest(
@@ -45,7 +49,7 @@ def main() -> None:
                 uid="10001",
                 name="Alice",
                 text="Sounds awesome, see you at 7pm!",
-                reply_to_id=f"msg_{m_at}",
+                reply_to_id="msg_dinner_01",
                 reply_preview="Let's grab dinner at Bistro 67 tonight!",
                 created_at=t0 + 75,
             )
