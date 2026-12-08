@@ -5,7 +5,7 @@ import asyncio, re, uuid
 from typing import Any, Sequence
 
 from .compat import LLMMessage, LLMRequest, MemoryCfg, ToolCall, ToolSpec, TurnContext, V2Config
-from .index import _BASE_INDEX_CACHE, _CN_STOP_BIGRAMS, _CN_STOP_CHARS, _ZONE_TOKEN_CACHE, _valid_alias, clean_display_name, get_or_load_index
+from .index import _BASE_INDEX_CACHE, _CN_STOP_BIGRAMS, _CN_STOP_CHARS, _ZONE_TOKEN_CACHE, _escape_user_body, _safe_display_label, _valid_alias, clean_display_name, get_or_load_index
 from .reader import DualAttentionReader, LLMCallFn, RecallResult, render_recall
 from .store import Conflict, MemoryStore, is_synthetic_chat
 
@@ -345,12 +345,15 @@ class MemoryService:
                 end = idx + 1
                 while end < n and (items[end]["ts"] - items[end - 1]["ts"]) < 120.0 and _PURE_STICKER_RE.match(_format_rec_text(items[end])): end += 1
                 if end - idx >= 2:
-                    sp = list(dict.fromkeys((bot_lbl if items[k]["role"] == "assistant" else (items[k]["who"] or items[k]["uid"] or "群友")) for k in range(idx, end)))
+                    sp = list(dict.fromkeys((bot_lbl if items[k]["role"] == "assistant" else (_safe_display_label(items[k]["who"]) or items[k]["uid"] or "群友")) for k in range(idx, end)))
                     rendered.append((False, f"（{'、'.join(sp[:3])}{'等' if len(sp) > 3 else ''} 连续发了 {end - idx} 条表情）"))
                     prev_ts = items[end - 1]["ts"]; idx = end; continue
             cap = 180 if (cur["role"] == "assistant" and idx < n - 2) else 600
+            if cur["role"] != "assistant":
+                txt = _escape_user_body(txt)
             if len(txt) > cap: txt = txt[:cap] + f"…(略{len(txt) - cap}字)"
-            spk = f"{bot_lbl}(@bot)" if cur["role"] == "assistant" else f"{cur['who'] or cur['uid']}(u:{cur['uid']})"
+            safe_who = _safe_display_label(cur["who"]) or cur["uid"]
+            spk = f"{bot_lbl}(@bot)" if cur["role"] == "assistant" else f"{safe_who}(u:{cur['uid']})"
             rendered.append((False, f"{spk}: {txt}"))
             prev_ts = cur["ts"]; idx += 1
         header, kept = "【群聊近期上下文】", []

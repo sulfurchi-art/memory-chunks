@@ -53,7 +53,7 @@ class MemoryChunks:
         cold_total_budget: int = 8800,
         max_rounds: int = 3,
     ) -> None:
-        self.provider: OpenAICompatProvider | None = None
+        self.provider: OpenAICompatProvider | None = llm_call if isinstance(llm_call, OpenAICompatProvider) else None
         if llm_call is None and (api_key or base_url or model):
             self.provider = OpenAICompatProvider(
                 api_key=api_key,

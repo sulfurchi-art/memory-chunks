@@ -101,7 +101,7 @@ class MemoryStore:
     def db_key(self) -> str: return str(self.path.resolve())
 
     @contextmanager
-    def db(self, write: bool = False):
+    def db(self, write: bool = False, *, read_tx: bool = False):
         if write:
             self._write_lock.acquire()
         conn: sqlite3.Connection | None = None
@@ -112,11 +112,13 @@ class MemoryStore:
             conn.execute("PRAGMA foreign_keys=ON")
             if write:
                 conn.execute("BEGIN IMMEDIATE")
+            elif read_tx:
+                conn.execute("BEGIN DEFERRED")
             yield conn
-            if write and conn.in_transaction:
+            if (write or read_tx) and conn.in_transaction:
                 conn.execute("COMMIT")
         except BaseException:
-            if write and conn is not None and conn.in_transaction:
+            if (write or read_tx) and conn is not None and conn.in_transaction:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
@@ -152,16 +154,20 @@ class MemoryStore:
             return self._content_rev_tx(db)
 
     def sidecar_hmac_key(self) -> bytes:
-        """Return per-DB 32-byte HMAC key stored in store_meta (created lazily when DB is writable)."""
-        with self.db(write=False) as db:
+        """Return per-DB 32-byte HMAC key stored in store_meta (strictly read-only when frozen)."""
+        with self.db(write=False, read_tx=True) as db:
             r = db.execute("SELECT value FROM store_meta WHERE key='sidecar_hmac_key'").fetchone()
             if r and r["value"]:
                 try:
                     return bytes.fromhex(str(r["value"]))
                 except ValueError:
                     pass
+            if self._is_frozen_tx(db):
+                return b""
         try:
             with self.db(write=True) as db:
+                if self._is_frozen_tx(db):
+                    return b""
                 r = db.execute("SELECT value FROM store_meta WHERE key='sidecar_hmac_key'").fetchone()
                 if r and r["value"]:
                     try:
@@ -390,13 +396,13 @@ class MemoryStore:
 
     def snapshot_version(self, chat: str) -> tuple[int, int, int]:
         norm = chat_id(chat)
-        with self.db() as db:
+        with self.db(write=False, read_tx=True) as db:
             c = db.execute("SELECT revision FROM chats WHERE chat=?", (norm,)).fetchone()
             return (int(c["revision"]) if c else 0, int(db.execute("SELECT COALESCE(MAX(id),0) FROM messages WHERE chat=?", (norm,)).fetchone()[0]), int(db.execute("SELECT COUNT(*) FROM memory_zones WHERE chat=?", (norm,)).fetchone()[0]))
 
     def all_chats_version(self, primary_chat: str) -> tuple[int, int, int, int]:
         _ = chat_id(primary_chat)
-        with self.db() as db:
+        with self.db(write=False, read_tx=True) as db:
             chats = [r for r in db.execute("SELECT chat,revision FROM chats").fetchall() if not is_synthetic_chat(r["chat"])]
             max_id = int(db.execute(
                 "SELECT COALESCE(MAX(id),0) FROM messages WHERE chat NOT LIKE 'selfverify_%' AND chat NOT LIKE '%_selfverify_%'"
@@ -416,7 +422,8 @@ class MemoryStore:
                     self.sync_zones(c)
             else:
                 self.sync_zones(prim)
-        with self.db() as db:
+        # Fix H4 TOCTOU: read chats, zones, messages, entries, and content_rev inside one atomic WAL read snapshot!
+        with self.db(write=False, read_tx=True) as db:
             crows = [r for r in (db.execute("SELECT * FROM chats ORDER BY chat ASC").fetchall() if cross_chat else db.execute("SELECT * FROM chats WHERE chat=?", (prim,)).fetchall()) if not is_synthetic_chat(r["chat"])]
             chat_names = {str(r["chat"]): str(r["name"] or "") for r in crows}
             ordered = ([prim] if prim in chat_names else []) + [str(r["chat"]) for r in crows if str(r["chat"]) != prim]
@@ -448,7 +455,7 @@ class MemoryStore:
 
     def fetch_messages_after(self, chat: str, after_id: int, *, is_cross_chat: bool = False) -> tuple[list[dict[str, Any]], list[tuple[str, int, str]]]:
         norm = chat_id(chat)
-        with self.db() as db:
+        with self.db(write=False, read_tx=True) as db:
             if is_cross_chat:
                 return ([_row_to_msg(r) for r in db.execute(f"{_MSG_SELECT} WHERE m.id>? ORDER BY m.id ASC", (int(after_id),)).fetchall() if not is_synthetic_chat(r["chat"])], [(str(z["chat"]), int(z["no"]), str(z["state"])) for z in db.execute("SELECT chat,no,state FROM memory_zones").fetchall() if not is_synthetic_chat(z["chat"])])
             return ([_row_to_msg(r) for r in db.execute(f"{_MSG_SELECT} WHERE m.chat=? AND m.id>? ORDER BY m.id ASC", (norm, int(after_id))).fetchall()], [(str(z["chat"]), int(z["no"]), str(z["state"])) for z in db.execute("SELECT chat,no,state FROM memory_zones WHERE chat=?", (norm,)).fetchall()])

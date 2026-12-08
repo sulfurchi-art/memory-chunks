@@ -20,7 +20,7 @@ from typing import Any
 
 from .client import MemoryChunks
 
-SERVER_INFO = {"name": "memory-chunks", "version": "0.1.1"}
+SERVER_INFO = {"name": "memory-chunks", "version": "0.1.2"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -146,7 +146,14 @@ def handle_tool_call(engine: MemoryChunks, name: str, args: dict[str, Any]) -> d
 def dispatch_rpc(engine: MemoryChunks, req: dict[str, Any]) -> dict[str, Any] | None:
     req_id = req.get("id")
     method = str(req.get("method") or "")
-    params = req.get("params") or {}
+    raw_params = req.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+        }
+    params: dict[str, Any] = raw_params or {}
     if method.startswith("notifications/"):
         return None
     if method == "ping":
@@ -164,8 +171,15 @@ def dispatch_rpc(engine: MemoryChunks, req: dict[str, Any]) -> dict[str, Any] | 
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
     if method == "tools/call":
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: arguments must be a JSON object"},
+            }
         try:
-            out = handle_tool_call(engine, str(params.get("name", "")), params.get("arguments") or {})
+            out = handle_tool_call(engine, str(params.get("name", "")), raw_args or {})
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -222,6 +236,9 @@ def main(argv: list[str] | None = None) -> None:
     try:
         for line in sys.stdin:
             if len(line) > max_line_bytes:
+                err_resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: line exceeds 2 MiB limit"}}
+                sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
                 continue
             line = line.strip()
             if not line:
@@ -234,6 +251,9 @@ def main(argv: list[str] | None = None) -> None:
                 sys.stdout.flush()
                 continue
             if not isinstance(req, dict):
+                err_resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
+                sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
                 continue
             resp = dispatch_rpc(engine, req)
             if resp is not None:

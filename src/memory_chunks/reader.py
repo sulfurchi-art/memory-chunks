@@ -95,6 +95,8 @@ def render_recall(result: RecallResult) -> str:
     return "\n".join(lines)
 
 _FILLER_QUOTE_RE = re.compile(r"^(?:好的|好呀|好吧|收到|嗯+|哦+|哈哈+|呵呵+|可以|是的|对的|行吧|没问题|ok|yes|no|好的好的)$", re.I)
+_QUOTE_PUNCT_RE = re.compile(r"[\s，,。\.！!？?、；;：:~～…\"'“”‘’（）()\[\]【】]+")
+_MEDIA_PLACEHOLDER_RE = re.compile(r"\[(?:image|图片|语音|视频|动画表情|表情包?|qq表情|文件|音频|sticker|emoji|face|cq:[^\]]+)\]", re.I)
 
 
 def _as_bool(val: Any) -> bool:
@@ -108,12 +110,14 @@ def _as_bool(val: Any) -> bool:
 def _norm(s: str) -> str: return _INVISIBLE_RE.sub("", str(s or "")).strip()
 
 def _quote_in_text(quote: str, raw_text: str, media_summary: str = "") -> bool:
-    norm_raw = _norm(raw_text)
-    if quote in norm_raw:
+    # Fix H1/M2: strip synthetic media placeholders ([Image]/[图片]/etc.) from raw_text so placeholder fragments
+    # like "[Image]" or "Im" cannot pass verbatim quote verification when no real text matches!
+    norm_raw = _MEDIA_PLACEHOLDER_RE.sub("", _norm(raw_text)).strip()
+    if norm_raw and quote in norm_raw:
         return True
     # Also accept the exact line-break rendering shown by format_msg_line ("\n" -> " / ")
     rendered = norm_raw.replace("\r", "").replace("\n", " / ")
-    if quote in rendered:
+    if rendered and quote in rendered:
         return True
     if media_summary:
         norm_ms = _norm(media_summary)
@@ -129,7 +133,10 @@ def _validate_evidence(evidence: Any, visible: dict[int, dict[str, Any]], entrie
         if not isinstance(item, dict): return [], hints, "evidence 元素必须为对象"
         ref, quote = str(item.get("ref") or "").strip(), _norm(item.get("quote") or "")
         if len(quote) < 2: return [], hints, f"引用 {ref or '?'} 的 quote 长度必须 >= 2"
-        if len(quote) <= 4 and _FILLER_QUOTE_RE.match(quote):
+        if _MEDIA_PLACEHOLDER_RE.fullmatch(quote):
+            return [], hints, f"引用 {ref or '?'} 的 quote 「{quote}」仅为媒体占位符，请引用实际原文或图摘内容"
+        core_q = _QUOTE_PUNCT_RE.sub("", quote)
+        if not core_q or (len(core_q) <= 4 and _FILLER_QUOTE_RE.match(core_q)):
             return [], hints, f"引用 {ref or '?'} 的 quote 「{quote}」仅为无信息口头禅，请引用包含实质事实的原句片段"
         if (mm := _REF_MSG_RE.match(ref)):
             mid = int(mm[1])

@@ -2,6 +2,19 @@
 
 All notable changes to **Memory Chunks** will be documented in this file.
 
+## [0.1.2] - 2026-12-08
+
+Follow-up hardening pass for **V4.6 Smart** closing all residual audit findings from the `v0.1.1` verification report:
+
+- **Atomic WAL snapshot reads (H4 TOCTOU)**: Wrapped `_build_snapshot`, `snapshot_version`, `all_chats_version`, and `fetch_messages_after` in `BEGIN DEFERRED` read transactions so `chats`/`zones`/`messages`/`content_rev` come from a single consistent SQLite WAL snapshot.
+- **Zero unverified `answer` leakage (H2)**: `DualAttentionMemoryBackend.recall_conversation_memory()` (and MCP `recall_memory`) now clears/replaces `answer` with the safe fallback message and empties `evidence` whenever `found=False`.
+- **Strict media-placeholder & punctuated-filler guard (H1 / M2)**: `_quote_in_text` strips synthetic media placeholders (`[Image]`, `[图片]`, `[语音]`, etc.) before matching raw message text, and `_validate_evidence` strips punctuation before rejecting filler-only quotes (`好的！`, `收到。`, etc.).
+- **Zero key leakage to custom/local URLs & model-aware routing (H3)**: Custom/local `base_url` endpoints (e.g. Ollama `127.0.0.1:11434`) no longer inherit `OPENAI_API_KEY`/`DEEPSEEK_API_KEY`; `MEMORY_CHUNKS_API_KEY` without an explicit URL now routes OpenAI models (`gpt-`/`o1`/`o3`/`o4`) to `api.openai.com`; passing an `OpenAICompatProvider` via `llm_call` preserves `MemoryChunks.provider` stats.
+- **Strict frozen-DB immutability (H6)**: `MemoryStore.sidecar_hmac_key()` checks `is_frozen()` before lazy key creation so frozen databases are never written to.
+- **Complete anti-spoofing (M1)**: `_SPOOF_TAG_RE` strips unclosed `(u:...` / `(@bot...` tags; MemPack `#D` collision check detects post-sanitization display-name collisions so attackers cannot invert `#D`; `_escape_user_body` escapes `| m:` to `｜ m:`; hot group context (`_format_group_hot_context`) now applies both `_safe_display_label` and `_escape_user_body`.
+- **Keyword-first daily & budget-protected packing (M15 / M16 / M19)**: `_pick_day` preserves top keyword hits first before filling remaining daily slots (fixing monthly+person evening hit drops); `_pack_slice` reserves `protected_ids` first under tight budgets; `_publish_base` evicts older `(rev, crev)` cache entries for the same scope.
+- **MCP JSON-RPC & CI matrix**: Rejects non-object `params` / `arguments` with `-32602`, non-object/oversized requests with `-32600`, and adds Python 3.13 to GitHub Actions CI.
+
 ## [0.1.1] - 2026-12-06
 
 Security, isolation, and correctness hardening for the **V4.6 Smart** engine (addressing all High, Medium, and Low findings from the independent security & reliability audit):

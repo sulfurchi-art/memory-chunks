@@ -111,13 +111,15 @@ class DualAttentionMemoryBackend:
             refresh=bool(refresh), session=session, llm_call=llm_call or self._llm_call,
             fast_first=fast_first, smart_gate=smart_gate,
         )
-        # Fix H2: NEVER leak unverified res.answer into rendered handoff text when found=False!
-        text = render_recall(res) if res.found else "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
+        # Fix H2: NEVER leak unverified res.answer into rendered handoff text OR returned dict when found=False!
+        safe_miss = "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
+        text = render_recall(res) if res.found else safe_miss
         if not text:
-            text = "在当前已检索并阅读的聊天记录片段中未见相关提及，无法确认。"
+            text = safe_miss
+        safe_answer = res.answer if res.found else safe_miss
         return {
             "ok": True, "backend": self.name, "room_id": chat, "model": self.reader_model, "reasoning_effort": self.reasoning_effort,
-            "found": res.found, "answer": res.answer, "text": text, "evidence": res.evidence, "rounds": res.rounds,
+            "found": res.found, "answer": safe_answer, "text": text, "evidence": res.evidence if res.found else [], "rounds": res.rounds,
             "exhausted": res.exhausted, "cross_chat": res.cross_chat, "index_ms": round(res.index_ms, 2),
             "recall_ms": round(res.recall_ms, 2), "tokens_budget_used": res.tokens_budget_used,
         }

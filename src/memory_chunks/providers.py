@@ -68,7 +68,9 @@ class OpenAICompatProvider:
         env_ds_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
         env_oai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
 
-        # Fix H3: strictly pair provider endpoint and API key (NEVER send OPENAI_API_KEY to DeepSeek!)
+        # Fix H3: strictly pair provider endpoint and API key (NEVER send OPENAI_API_KEY to DeepSeek or arbitrary custom/local URLs!)
+        m_low = str(model or os.environ.get("MEMORY_CHUNKS_MODEL") or "").lower()
+        is_oai_model = any(k in m_low for k in ("gpt-", "o1", "o3", "o4"))
         if explicit_url:
             raw_url = explicit_url.rstrip("/")
             if api_key is not None:
@@ -80,19 +82,26 @@ class OpenAICompatProvider:
             elif "openai.com" in raw_url.lower():
                 resolved_key = env_oai_key
             else:
-                resolved_key = env_oai_key or env_ds_key
+                resolved_key = ""
             default_model = "gpt-4o-mini" if "openai.com" in raw_url.lower() else "deepseek-chat"
         elif api_key is not None:
             resolved_key = api_key.strip()
-            m_low = str(model or os.environ.get("MEMORY_CHUNKS_MODEL") or "").lower()
-            if any(k in m_low for k in ("gpt-", "o1", "o3", "o4")):
+            if is_oai_model:
                 raw_url = "https://api.openai.com/v1"
                 default_model = "gpt-4o-mini"
             else:
                 raw_url = "https://api.deepseek.com/v1"
                 default_model = "deepseek-chat"
-        elif env_mc_key or env_ds_key:
-            resolved_key = env_mc_key or env_ds_key
+        elif env_mc_key:
+            resolved_key = env_mc_key
+            if is_oai_model:
+                raw_url = "https://api.openai.com/v1"
+                default_model = "gpt-4o-mini"
+            else:
+                raw_url = "https://api.deepseek.com/v1"
+                default_model = "deepseek-chat"
+        elif env_ds_key:
+            resolved_key = env_ds_key
             raw_url = "https://api.deepseek.com/v1"
             default_model = "deepseek-chat"
         elif env_oai_key:
@@ -171,7 +180,7 @@ class OpenAICompatProvider:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "memory-chunks/0.1.1",
+            "User-Agent": "memory-chunks/0.1.2",
             **self.extra_headers,
         }
         if self.api_key:

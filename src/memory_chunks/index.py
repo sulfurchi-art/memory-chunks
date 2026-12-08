@@ -97,17 +97,22 @@ _MAX_SIDECAR_COMPRESSED = 64 * 1024 * 1024
 _MAX_SIDECAR_RAW = 128 * 1024 * 1024
 _MAX_SIDECARS_PER_DB = 16
 _SIDECAR_MAGIC = b"MC4H"
-_SPOOF_TAG_RE = re.compile(r"\((?:u:|@bot)[^)]*\)", re.I)
+_SPOOF_TAG_RE = re.compile(r"\((?:u:|@bot)[^)]*\)?", re.I)
+_MEMPACK_PIPE_RE = re.compile(r"\|\s*m:", re.I)
 
 
 def _safe_display_label(name: str) -> str:
-    """Strip prompt-structure spoofing sequences like `(u:10001)` or `(@bot)` from user-supplied display names."""
+    """Strip closed or unclosed prompt-structure spoofing sequences like `(u:10001)` or `(@bot` from user names."""
     return _SPOOF_TAG_RE.sub("", clean_display_name(name)).strip()
 
 
 def _escape_user_body(raw: str) -> str:
-    """Neutralize user-typed `[图摘:` markers so user text cannot spoof system media summaries."""
-    return raw.replace("[图摘:", "［图摘:") if "[图摘:" in raw else raw
+    """Neutralize user-typed `[图摘:` and `| m:` markers so user text cannot spoof media summaries or burst folds."""
+    if "[图摘:" in raw:
+        raw = raw.replace("[图摘:", "［图摘:")
+    if "|" in raw:
+        raw = _MEMPACK_PIPE_RE.sub("｜ m:", raw)
+    return raw
 
 
 def _media_summary_digest(zmsgs: Sequence[dict[str, Any]]) -> int:
@@ -1102,6 +1107,7 @@ class DualAttentionIndex:
         uid_to_disp: dict[str, str] = {}
         uid_freq: Counter[str] = Counter()
         disp_to_uids: dict[str, set[str]] = defaultdict(set)
+        full_dn_to_uids: dict[str, set[str]] = defaultdict(set)
         full_colliding: set[str] = set()
         for m in msgs:
             if m.get("role") == "assistant":
@@ -1111,7 +1117,10 @@ class DualAttentionIndex:
             cu = self._canon_uid(uid)
             dn = _safe_display_label(m.get("name") or "") or uid
             uid_to_full[uid] = dn
-            if len(self.alias_to_uids.get(dn.lower(), ())) > 1:
+            full_dn_to_uids[dn.lower()].add(cu)
+        for uid, dn in uid_to_full.items():
+            cu = self._canon_uid(uid)
+            if len(full_dn_to_uids[dn.lower()]) > 1 or len(self.alias_to_uids.get(dn.lower(), ())) > 1:
                 full_colliding.add(uid)
             # Semantic short label: 4 chars for ASCII / 2 chars for Chinese when non-colliding
             base_short = dn[:4] if dn.isascii() else dn[:2]
@@ -1256,35 +1265,54 @@ class DualAttentionIndex:
         return lines, added, zones
 
     def _pack_slice(self, msgs: list[dict[str, Any]], header: str, *, budget: int, seen: set[int], sort_chronological: bool = False, bot_max_chars: int = 900, collapse_stickers: bool = False, collapse_fillers: bool = False, use_mempack: bool = False, protected_ids: set[int] | None = None) -> tuple[str, dict[int, dict[str, Any]], int, set[tuple[str, int]]]:
-        chosen, used, sticker_run = [], 16, 0
+        chosen_pairs: list[tuple[int, dict[str, Any]]] = []
+        used, sticker_run = 16, 0
         # Keep selection budget disciplined so MemPack yields real token savings without over-packing short chapters
         eff_budget = int(budget * 1.12) if use_mempack else budget
-        for m in msgs:
+
+        def _msg_cost(m: dict[str, Any]) -> int:
             mid = m["id"]
-            if mid in seen:
+            if bot_max_chars < 900 and m.get("role") == "assistant":
+                return token_estimate(format_msg_line(m, max_chars=bot_max_chars))
+            if (c := self.msg_cost.get(mid)) is None:
+                c = token_estimate(format_msg_line(m)); self.msg_cost[mid] = c
+            return c
+
+        # Fix M16: reserve protected hit messages FIRST so tight budgets never drop the hit itself before context!
+        chosen_ids: set[int] = set()
+        if protected_ids:
+            for idx_i, m in enumerate(msgs):
+                mid = m["id"]
+                if mid in seen or mid not in protected_ids or mid in chosen_ids:
+                    continue
+                c = _msg_cost(m)
+                if used + c > eff_budget and chosen_pairs:
+                    continue
+                chosen_pairs.append((idx_i, m)); chosen_ids.add(mid); used += c
+
+        for idx_i, m in enumerate(msgs):
+            mid = m["id"]
+            if mid in seen or mid in chosen_ids:
                 continue
-            is_prot = bool(protected_ids and mid in protected_ids)
             txt_s = str(m.get("text") or "").strip()
-            if collapse_stickers and not is_prot and _PURE_STICKER_LINE_RE.match(txt_s):
+            if collapse_stickers and _PURE_STICKER_LINE_RE.match(txt_s):
                 sticker_run += 1
                 if sticker_run > 1:
                     continue
             else:
                 sticker_run = 0
-            if collapse_fillers and not is_prot and not m.get("media_summary") and len(txt_s) <= 4 and _FILLER_LINE_RE.match(txt_s):
+            if collapse_fillers and not m.get("media_summary") and len(txt_s) <= 4 and _FILLER_LINE_RE.match(txt_s):
                 continue
-            if bot_max_chars < 900 and m.get("role") == "assistant":
-                c = token_estimate(format_msg_line(m, max_chars=bot_max_chars))
-            else:
-                if (c := self.msg_cost.get(mid)) is None:
-                    c = token_estimate(format_msg_line(m)); self.msg_cost[mid] = c
-            if used + c > eff_budget and chosen:
+            c = _msg_cost(m)
+            if used + c > eff_budget and chosen_pairs:
                 break
-            chosen.append(m); used += c
-        if not chosen:
+            chosen_pairs.append((idx_i, m)); chosen_ids.add(mid); used += c
+        if not chosen_pairs:
             return "", {}, 0, set()
         if sort_chronological:
-            chosen.sort(key=lambda r: (r["created"], r["id"]))
+            chosen = [m for _, m in sorted(chosen_pairs, key=lambda p: (p[1]["created"], p[1]["id"]))]
+        else:
+            chosen = [m for _, m in sorted(chosen_pairs, key=lambda p: p[0])]
         if use_mempack:
             lines, added, zones = self._render_msgs_mempack(chosen, bot_max_chars=bot_max_chars, protected_ids=protected_ids)
             rendered = header + "\n" + "\n".join(lines)
@@ -1645,27 +1673,58 @@ class DualAttentionIndex:
             if tuids:
                 hits = [i for i, m in enumerate(day_cands) if m["uid"] in tuids or (alows and any(al in m["text"].lower() for al in alows))]
                 if hits:
+                    kw_hits = sorted((i for i in hits if q_sc.get(day_cands[i]["id"], 0.0) > 0), key=lambda i: (q_sc[day_cands[i]["id"]], i), reverse=True)
                     lim_h = max(12, cap // 2)
                     if len(hits) > lim_h:
-                        kw_hits = sorted((i for i in hits if q_sc.get(day_cands[i]["id"], 0.0) > 0), key=lambda i: q_sc[day_cands[i]["id"]], reverse=True)[: max(8, lim_h // 2)]
-                        rem_h = max(4, lim_h - len(kw_hits))
+                        top_kw = kw_hits[: max(8, lim_h // 2)]
+                        rem_h = max(4, lim_h - len(top_kw))
                         half = max(3, rem_h // 2)
                         rich = sorted(hits, key=lambda i: (len(day_cands[i]["text"].strip()), i), reverse=True)[:half]
                         step = max(1, len(hits) // max(1, half))
                         spread = [hits[k] for k in range(0, len(hits), step)][:half]
-                        hits = sorted(set(kw_hits) | set(rich) | set(spread))
-                    picked: set[int] = set()
-                    for hi in hits:
+                        hits = sorted(set(top_kw) | set(rich) | set(spread))
+                    # Fix M15: preserve top keyword hits first before filling remaining daily cap!
+                    chosen_idx: set[int] = set()
+                    for hi in kw_hits:
+                        if len(chosen_idx) >= cap:
+                            break
+                        chosen_idx.add(hi)
+                    for hi in kw_hits:
+                        if len(chosen_idx) >= cap:
+                            break
                         hc = day_cands[hi]["orig_chat"]
-                        for d in (-1, 0, 1):
-                            if 0 <= (ni := hi + d) < len(day_cands) and day_cands[ni]["orig_chat"] == hc: picked.add(ni)
-                    return [day_cands[i]["id"] for i in sorted(picked)[:cap]]
+                        for d in (-1, 1):
+                            if len(chosen_idx) >= cap:
+                                break
+                            if 0 <= (ni := hi + d) < len(day_cands) and day_cands[ni]["orig_chat"] == hc:
+                                chosen_idx.add(ni)
+                    if len(chosen_idx) < cap:
+                        rem_pool: set[int] = set()
+                        for hi in hits:
+                            hc = day_cands[hi]["orig_chat"]
+                            for d in (-1, 0, 1):
+                                if 0 <= (ni := hi + d) < len(day_cands) and day_cands[ni]["orig_chat"] == hc and ni not in chosen_idx:
+                                    rem_pool.add(ni)
+                        rem_uniq = sorted(rem_pool)
+                        need = cap - len(chosen_idx)
+                        if len(rem_uniq) <= need:
+                            chosen_idx.update(rem_uniq)
+                        else:
+                            step = max(1, len(rem_uniq) // max(1, need))
+                            chosen_idx.update(rem_uniq[k] for k in range(0, len(rem_uniq), step)[:need])
+                    return [day_cands[i]["id"] for i in sorted(chosen_idx)[:cap]]
             lim = min(cap, 90)
             if len(day_cands) <= lim: return [m["id"] for m in day_cands]
-            kw_all = sorted((i for i, m in enumerate(day_cands) if q_sc.get(m["id"], 0.0) > 0), key=lambda i: q_sc[day_cands[i]["id"]], reverse=True)[: lim // 2]
-            step = max(1, len(day_cands) // max(1, lim - len(kw_all)))
-            spread_all = [i for i in range(0, len(day_cands), step)][: lim - len(kw_all)]
-            return [day_cands[i]["id"] for i in sorted(set(kw_all) | set(spread_all))[:lim]]
+            kw_cap = max(1, lim // 2) if lim >= 2 else lim
+            kw_all = sorted((i for i, m in enumerate(day_cands) if q_sc.get(m["id"], 0.0) > 0), key=lambda i: (q_sc[day_cands[i]["id"]], i), reverse=True)[:kw_cap]
+            kw_set = set(kw_all)
+            rem = max(0, lim - len(kw_all))
+            if rem > 0:
+                step = max(1, len(day_cands) // rem)
+                spread_all = [i for i in range(0, len(day_cands), step) if i not in kw_set][:rem]
+            else:
+                spread_all = []
+            return [day_cands[i]["id"] for i in sorted(kw_set | set(spread_all))[:lim]]
 
         # Multi-date balancing: avoid letting an earlier busy date fill all 110 slots and drop later dates
         by_day: dict[tuple[int, int, int], list[dict[str, Any]]] = defaultdict(list)
@@ -1699,10 +1758,20 @@ class DualAttentionIndex:
 
 
 def _publish_base(key: tuple[Any, ...], idx: DualAttentionIndex) -> DualAttentionIndex:
-    """Publish base index, rejecting stale concurrent rebuilds with older content_rev or last_msg_id (Fix H4)."""
+    """Publish base index, rejecting stale concurrent rebuilds and evicting older revisions for same scope (Fix H4 & M19)."""
     with _CACHE_LOCK:
         ex = _BASE_INDEX_CACHE.get(key)
         if ex is None or (idx.content_rev, idx.last_msg_id) > (ex.content_rev, ex.last_msg_id) or (idx.content_rev == ex.content_rev and idx.last_msg_id == ex.last_msg_id and idx.delta_count == 0):
+            if len(key) >= 7:
+                db_k, sc_k, rev_k, crev_k, _, idr_k, asig_k = key[:7]
+                stale_keys = [
+                    k for k in _BASE_INDEX_CACHE
+                    if k != key and len(k) >= 7
+                    and k[0] == db_k and k[1] == sc_k and k[5] == idr_k and k[6] == asig_k
+                    and (k[2], k[3]) <= (rev_k, crev_k)
+                ]
+                for sk in stale_keys:
+                    _BASE_INDEX_CACHE.pop(sk, None)
             _BASE_INDEX_CACHE[key] = idx; _BASE_INDEX_CACHE.move_to_end(key)
             while len(_BASE_INDEX_CACHE) > _MAX_BASE_CACHE:
                 _BASE_INDEX_CACHE.popitem(last=False)
