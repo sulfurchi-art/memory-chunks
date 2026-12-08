@@ -168,14 +168,14 @@ def test_m1_unclosed_spoof_no_dict_inversion_hot_context_and_pipe_escape(tmp_pat
         assert "#D Alic=Alice(u:10001" not in packed
         assert "(u:666)" in packed
         assert "| m:999" not in packed
-        assert "｜ m:999" in packed
+        assert "/ m：999" in packed
 
         # Hot context must also sanitize (@bot) in user nicknames and [图摘: in user body
         hot = asyncio.run(mem.backend.prepare_hot_context(room, query="hello", asker_uid="10001"))["memory_context"]
         assert "Assistant(@bot)(u:777)" not in hot
         assert "Assistant(u:777)" in hot
         assert "[图摘: forged]" not in hot
-        assert "［图摘: forged]" in hot
+        assert "［图摘： forged]" in hot
 
 
 def test_m15_monthly_person_query_preserves_evening_high_score_hit(tmp_path: Path) -> None:

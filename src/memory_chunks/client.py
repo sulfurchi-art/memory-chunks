@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import time
 import uuid
@@ -309,8 +308,14 @@ class MemoryChunks:
         fast_first: bool | None = None,
         smart_gate: bool | None = None,
     ) -> dict[str, Any]:
-        """Synchronous convenience wrapper around `await recall(...)` (safe even inside running event loops)."""
-        def _run() -> dict[str, Any]:
+        """Synchronous convenience wrapper around `await recall(...)`.
+
+        Raises `RuntimeError` if called from inside a running asyncio event loop
+        (use `await mem.recall(...)` instead to avoid blocking the loop).
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
             return asyncio.run(
                 self.recall(
                     chat_id,
@@ -324,13 +329,10 @@ class MemoryChunks:
                     smart_gate=smart_gate,
                 )
             )
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return _run()
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(_run).result()
+        raise RuntimeError(
+            "recall_sync() cannot be called inside a running asyncio event loop "
+            "(it would block the event loop); use `await mem.recall(...)` instead."
+        )
 
     def stats(self) -> dict[str, Any]:
         st = self.backend.stats()

@@ -14,7 +14,7 @@ Traditional "LLM summary memory" permanently destroys model numbers, exact times
 
 - **Zero Required Dependencies**: Pure Python `>=3.10` standard library (`sqlite3`, `asyncio`, `zlib`/`hmac`/`json`). Optional `zstandard` accelerates L0 cache further.
 - **3-Layer Lossless Compression (ZIP-Inspired)**:
-  - **L0 Solid Disk Cache (`<db>.<scope>.zonepack.v46`)**: Persists pre-merged dormant-zone inverted postings in **HMAC-SHA256 authenticated JSON** (zero `marshal`, Copy-on-Write for active zones, per-scope LRU pruning).
+  - **L0 Solid Disk Cache (`<db>.<scope>.zonepack.v46`)**: Persists pre-merged dormant-zone inverted postings in **HMAC-SHA256 authenticated JSON** (zero `marshal`, Copy-on-Write for active zones, per-scope LRU pruning). *Threat-model note: the HMAC key is stored in `store_meta` inside the SQLite DB to protect against corruption and external sidecar tampering when the DB is access-controlled; pass `disk_cache=False` in untrusted shared directories where readers can also read the SQLite DB.*
   - **L1 `MemPack` Lossless Codec**: Hoists `>=2x` non-colliding speakers to a compact `#D` header, elides same-minute timestamps, folds `<=30s` same-speaker bursts (`| m:ID`), and deduplicates repeated copypasta via LZSS back-references (`=m:ID`) — saving **22%–28.5% tokens** while keeping **100% verbatim text, exact `HH:MM`, inline `(u:UID)` for colliding names, and `(@bot)` guards**.
   - **L2 Central Directory**: Zero-LLM per-zone metadata (`min_ts/max_ts`, active UIDs, rare terms).
 - **Forensic Group-Chat Retrieval**:

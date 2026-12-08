@@ -103,7 +103,7 @@ def test_l0_rejects_corrupted_tampered_and_bomb_sidecars(tmp_path: Path) -> None
     assert (time.perf_counter() - t_b0) < 2.0
 
 
-def test_recall_sync_safe_inside_running_event_loop(tmp_path: Path) -> None:
+def test_recall_sync_fails_fast_inside_running_event_loop(tmp_path: Path) -> None:
     clear_index_caches()
 
     async def inner() -> dict[str, Any]:
@@ -117,7 +117,9 @@ def test_recall_sync_safe_inside_running_event_loop(tmp_path: Path) -> None:
                     "evidence": [{"ref": f"m:{m}", "quote": "Wooting 60HE"}],
                 })
 
-            return mem.recall_sync("chat:group:lp", "keyboard", llm_call=ok_llm)
+            with pytest.raises(RuntimeError, match="await mem.recall"):
+                mem.recall_sync("chat:group:lp", "keyboard", llm_call=ok_llm)
+            return await mem.recall("chat:group:lp", "keyboard", llm_call=ok_llm)
 
     res = asyncio.run(inner())
     assert res["found"] is True and "Wooting 60HE" in res["text"]

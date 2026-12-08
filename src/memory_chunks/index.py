@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, timedelta, timezone
-import hashlib, hmac, json, math, os, re, threading, time, zlib
+import hashlib, hmac, json, math, os, re, threading, time, unicodedata, zlib
 from pathlib import Path
 from threading import Lock
 from typing import Any, Mapping, Sequence
@@ -97,21 +97,24 @@ _MAX_SIDECAR_COMPRESSED = 64 * 1024 * 1024
 _MAX_SIDECAR_RAW = 128 * 1024 * 1024
 _MAX_SIDECARS_PER_DB = 16
 _SIDECAR_MAGIC = b"MC4H"
-_SPOOF_TAG_RE = re.compile(r"\((?:u:|@bot)[^)]*\)?", re.I)
-_MEMPACK_PIPE_RE = re.compile(r"\|\s*m:", re.I)
+_SPOOF_TAG_RE = re.compile(r"\(\s*(?:(?:u|uid)\s*:|@\s*bot)[^)]*\)?", re.I)
+_MEMPACK_PIPE_RE = re.compile(r"[|｜¦│┃]\s*m\s*[:：]", re.I)
+_MEDIA_TAG_SPOOF_RE = re.compile(r"[\[［]\s*图摘\s*[:：]")
+_LINE_BREAK_RE = re.compile(r"(?:\r\n|\r|\n|\u2028|\u2029)+")
 
 
 def _safe_display_label(name: str) -> str:
-    """Strip closed or unclosed prompt-structure spoofing sequences like `(u:10001)` or `(@bot` from user names."""
-    return _SPOOF_TAG_RE.sub("", clean_display_name(name)).strip()
+    """NFKC-normalize and strip closed/unclosed prompt-structure spoof tags like `(u:10001)`, `（u：10001）`, `(@bot` (Fix R2)."""
+    norm = unicodedata.normalize("NFKC", clean_display_name(name))
+    return _WS_RE.sub(" ", _SPOOF_TAG_RE.sub("", norm)).strip()
 
 
 def _escape_user_body(raw: str) -> str:
-    """Neutralize user-typed `[图摘:` and `| m:` markers so user text cannot spoof media summaries or burst folds."""
-    if "[图摘:" in raw:
-        raw = raw.replace("[图摘:", "［图摘:")
-    if "|" in raw:
-        raw = _MEMPACK_PIPE_RE.sub("｜ m:", raw)
+    """Neutralize user-typed `[图摘:` and pipe `m:` markers (ASCII/fullwidth/broken-bar) so user text cannot spoof structure (Fix R4)."""
+    if "图摘" in raw:
+        raw = _MEDIA_TAG_SPOOF_RE.sub("［图摘：", raw)
+    if any(ch in raw for ch in ("|", "｜", "¦", "│", "┃")):
+        raw = _MEMPACK_PIPE_RE.sub(" / m：", raw)
     return raw
 
 
@@ -397,11 +400,11 @@ def _split_query_clauses(query: str) -> list[str]:
     return []
 
 def format_msg_line(m: dict[str, Any], *, max_chars: int = 900, reply_mid: int | None = None) -> str:
-    txt = _escape_user_body(_INVISIBLE_RE.sub("", str(m.get("text") or "")).replace("\r", "").replace("\n", " / ").strip())
-    msum = _INVISIBLE_RE.sub("", str(m.get("media_summary") or "")).replace("\r", "").replace("\n", " ").strip()
+    txt = _escape_user_body(_LINE_BREAK_RE.sub(" / ", _INVISIBLE_RE.sub("", str(m.get("text") or ""))).strip())
+    msum = _LINE_BREAK_RE.sub(" ", _INVISIBLE_RE.sub("", str(m.get("media_summary") or ""))).strip()
     if msum and msum[:16] not in txt:
         txt = f"{txt} [图摘: {msum}]".strip()
-    rp = _escape_user_body(_INVISIBLE_RE.sub("", str(m.get("reply_preview") or "")).replace("\r", "").replace("\n", " ").strip())
+    rp = _escape_user_body(_LINE_BREAK_RE.sub(" ", _INVISIBLE_RE.sub("", str(m.get("reply_preview") or ""))).strip())
     if rp and "[引用" not in txt and "[回复" not in txt:
         rtag = f"[回复 m:{reply_mid}: {rp[:36]}]" if reply_mid else f"[回复:{rp[:44]}]"
         txt = f"{rtag} {txt}".strip()
@@ -411,11 +414,13 @@ def format_msg_line(m: dict[str, Any], *, max_chars: int = 900, reply_mid: int |
     tm = f"{'~' if m.get('time_estimated') else ''}{datetime.fromtimestamp(m['created'], TZ_CN).strftime('%H:%M')}"
     return f"[m:{m['id']}] {tm} {_safe_display_label(m.get('name') or '') or tag}({tag}): {txt}"
 
-def _render_msgs(msgs: list[dict[str, Any]], *, bot_max_chars: int = 900, ext_to_mid: Mapping[tuple[str, str], int] | None = None) -> tuple[list[str], dict[int, dict[str, Any]], set[tuple[str, int]]]:
+def _render_msgs(msgs: list[dict[str, Any]], *, bot_max_chars: int = 900, ext_to_mid: Mapping[tuple[str, str], int] | None = None, gap_before: Mapping[int, int] | None = None) -> tuple[list[str], dict[int, dict[str, Any]], set[tuple[str, int]]]:
     lines, added, zones, last_day = [], {}, set(), ""
     for m in msgs:
         if (day := datetime.fromtimestamp(m["created"], TZ_CN).strftime("%Y-%m-%d")) != last_day:
             lines.append(f"--- {day} ---"); last_day = day
+        if gap_before and (skipped := gap_before.get(m["id"], 0)) > 0:
+            lines.append(f"--- (中间省略 {skipped} 条消息) ---")
         mc = bot_max_chars if m.get("role") == "assistant" else 900
         rmid = ext_to_mid.get((m["orig_chat"], m.get("reply_to_ext_id") or "")) if (ext_to_mid and m.get("reply_to_ext_id")) else None
         lines.append(format_msg_line(m, max_chars=mc, reply_mid=rmid)); added[m["id"]] = m; zones.add((m["orig_chat"], m["orig_zone"]))
@@ -1091,6 +1096,7 @@ class DualAttentionIndex:
         *,
         bot_max_chars: int = 900,
         protected_ids: set[int] | None = None,
+        gap_before: Mapping[int, int] | None = None,
     ) -> tuple[list[str], dict[int, dict[str, Any]], set[tuple[str, int]]]:
         """L1 MemPack Lossless In-Context Codec:
         - #D chapter header dictionary removes repetitive (u:10-digit-QQ) while preserving readable short names
@@ -1182,11 +1188,15 @@ class DualAttentionIndex:
                 lines.append(f"--- {day} ---")
                 last_day = day
                 last_hm = ""
+            if gap_before and (skipped := gap_before.get(mid, 0)) > 0:
+                _flush_fold()
+                lines.append(f"--- (中间省略 {skipped} 条消息) ---")
+                last_hm = ""
 
             is_bot = m.get("role") == "assistant"
-            raw_txt = _escape_user_body(_INVISIBLE_RE.sub("", str(m.get("text") or "")).replace("\r", "").replace("\n", " / ").strip())
+            raw_txt = _escape_user_body(_LINE_BREAK_RE.sub(" / ", _INVISIBLE_RE.sub("", str(m.get("text") or ""))).strip())
             tlist, body = extract_lead_mentions(raw_txt) if (not is_bot and raw_txt) else ([], raw_txt)
-            msum = _INVISIBLE_RE.sub("", str(m.get("media_summary") or "")).replace("\r", "").replace("\n", " ").strip()
+            msum = _LINE_BREAK_RE.sub(" ", _INVISIBLE_RE.sub("", str(m.get("media_summary") or ""))).strip()
             if msum and msum[:16] not in body:
                 body = f"{body} [图摘: {msum}]".strip()
             mc = bot_max_chars if is_bot else 900
@@ -1226,7 +1236,7 @@ class DualAttentionIndex:
                         t_lbls.append(t_disp)
                 if t_lbls:
                     tags_parts.append("→" + ",".join(t_lbls))
-            if (rp := _escape_user_body(_INVISIBLE_RE.sub("", str(m.get("reply_preview") or "")).replace("\r", "").replace("\n", " ").strip())):
+            if (rp := _escape_user_body(_LINE_BREAK_RE.sub(" ", _INVISIBLE_RE.sub("", str(m.get("reply_preview") or ""))).strip())):
                 rmid = self.ext_to_mid.get((m["orig_chat"], m.get("reply_to_ext_id") or "")) if m.get("reply_to_ext_id") else None
                 tags_parts.append(f"回复 m:{rmid}:{rp[:24]}" if rmid else f"回复:{rp[:28]}")
             tag_str = f"[{' '.join(tags_parts)}]" if tags_parts else ""
@@ -1290,6 +1300,7 @@ class DualAttentionIndex:
                     continue
                 chosen_pairs.append((idx_i, m)); chosen_ids.add(mid); used += c
 
+        hit_budget_cap = False
         for idx_i, m in enumerate(msgs):
             mid = m["id"]
             if mid in seen or mid in chosen_ids:
@@ -1305,20 +1316,28 @@ class DualAttentionIndex:
                 continue
             c = _msg_cost(m)
             if used + c > eff_budget and chosen_pairs:
+                hit_budget_cap = True
                 break
             chosen_pairs.append((idx_i, m)); chosen_ids.add(mid); used += c
         if not chosen_pairs:
             return "", {}, 0, set()
         if sort_chronological:
-            chosen = [m for _, m in sorted(chosen_pairs, key=lambda p: (p[1]["created"], p[1]["id"]))]
+            ordered_pairs = sorted(chosen_pairs, key=lambda p: (p[1]["created"], p[1]["id"]))
         else:
-            chosen = [m for _, m in sorted(chosen_pairs, key=lambda p: p[0])]
+            ordered_pairs = sorted(chosen_pairs, key=lambda p: p[0])
+        chosen = [m for _, m in ordered_pairs]
+        gap_before: dict[int, int] = {}
+        if hit_budget_cap and protected_ids and len(ordered_pairs) >= 2:
+            for k in range(1, len(ordered_pairs)):
+                prev_idx, cur_idx = ordered_pairs[k - 1][0], ordered_pairs[k][0]
+                if cur_idx > prev_idx + 1:
+                    gap_before[ordered_pairs[k][1]["id"]] = cur_idx - prev_idx - 1
         if use_mempack:
-            lines, added, zones = self._render_msgs_mempack(chosen, bot_max_chars=bot_max_chars, protected_ids=protected_ids)
+            lines, added, zones = self._render_msgs_mempack(chosen, bot_max_chars=bot_max_chars, protected_ids=protected_ids, gap_before=gap_before or None)
             rendered = header + "\n" + "\n".join(lines)
             real_tok = token_estimate(rendered)
             return rendered, added, real_tok, zones
-        lines, added, zones = _render_msgs(chosen, bot_max_chars=bot_max_chars, ext_to_mid=self.ext_to_mid)
+        lines, added, zones = _render_msgs(chosen, bot_max_chars=bot_max_chars, ext_to_mid=self.ext_to_mid, gap_before=gap_before or None)
         return header + "\n" + "\n".join(lines), added, used, zones
 
     def build_static_prefix(
@@ -1763,12 +1782,12 @@ def _publish_base(key: tuple[Any, ...], idx: DualAttentionIndex) -> DualAttentio
         ex = _BASE_INDEX_CACHE.get(key)
         if ex is None or (idx.content_rev, idx.last_msg_id) > (ex.content_rev, ex.last_msg_id) or (idx.content_rev == ex.content_rev and idx.last_msg_id == ex.last_msg_id and idx.delta_count == 0):
             if len(key) >= 7:
-                db_k, sc_k, rev_k, crev_k, _, idr_k, asig_k = key[:7]
+                db_k, sc_k, rev_k, crev_k, _, idr_k, _ = key[:7]
                 stale_keys = [
                     k for k in _BASE_INDEX_CACHE
                     if k != key and len(k) >= 7
-                    and k[0] == db_k and k[1] == sc_k and k[5] == idr_k and k[6] == asig_k
-                    and (k[2], k[3]) <= (rev_k, crev_k)
+                    and k[0] == db_k and k[1] == sc_k
+                    and (k[2], k[3], k[5]) <= (rev_k, crev_k, idr_k)
                 ]
                 for sk in stale_keys:
                     _BASE_INDEX_CACHE.pop(sk, None)

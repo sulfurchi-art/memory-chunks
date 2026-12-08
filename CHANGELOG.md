@@ -2,6 +2,19 @@
 
 All notable changes to **Memory Chunks** will be documented in this file.
 
+## [0.1.3] - 2026-12-09
+
+Targeted security & reliability hardening for **V4.6 Smart** closing all actionable items from the `v0.1.2` verification report:
+
+- **R1 (High) — Hot-context newline spoofing defense**: Flattened `\r`, `\n`, `\u2028`, and `\u2029` to ` / ` in `_format_rec_text` (`reply_preview`), `_format_group_hot_context`, `format_msg_line`, and `_render_msgs_mempack`, eliminating multi-line forged speaker injection in hot context.
+- **R2 — NFKC fullwidth/whitespace spoof-tag stripping**: `_safe_display_label` now NFKC-normalizes nicknames before stripping closed/unclosed `(u:...)`, `(uid:...)`, and `(@bot)` variants (blocking `（u:10001）`, `(u：10001)`, `( u:10001)`, `(＠bot)`).
+- **R3 — Exact hostname matching for provider key pairing**: `OpenAICompatProvider` now compares `urlparse(raw_url).hostname` strictly against `openai.com`/`*.openai.com` and `deepseek.com`/`*.deepseek.com` instead of URL substring matching.
+- **R4 — Broadened pipe `m:` escape**: `_escape_user_body` neutralizes ASCII, fullwidth, and broken-bar pipe variants (`|m :`, `| m：`, `¦ m:`, `｜m:`) as well as fullwidth `[图摘：`.
+- **M19 — Cross-`identity_rev` cache eviction**: `_publish_base` now evicts older `(rev, crev, identity_rev)` entries for the same `(db_key, scope)` so new-member arrivals do not fill `_BASE_INDEX_CACHE` with stale snapshots.
+- **M16 — Non-contiguous budget gap marker**: `_pack_slice` inserts `--- (中间省略 N 条消息) ---` whenever tight budgets skip intermediate context before a preserved `protected_ids` hit.
+- **R6 — Fail-fast `recall_sync()` inside running event loops**: Calling `recall_sync()` from inside a running asyncio loop now raises a clear `RuntimeError` directing callers to `await mem.recall(...)` instead of blocking the outer loop.
+- **L0 threat-model documentation**: Explicitly documented in `README.md` that the L0 sidecar HMAC key resides in SQLite `store_meta` (recommend `disk_cache=False` when untrusted parties have direct DB read access).
+
 ## [0.1.2] - 2026-12-08
 
 Follow-up hardening pass for **V4.6 Smart** closing all residual audit findings from the `v0.1.1` verification report:

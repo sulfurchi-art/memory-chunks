@@ -103,8 +103,15 @@ def _media_tags(media_refs: Sequence[Any] = (), image_urls: Sequence[str] = (), 
     if mtag and mtag not in tags: tags.append(mtag)
     return tags
 
+_LINE_BREAK_RE = re.compile(r"(?:\r\n|\r|\n|\u2028|\u2029)+")
+
+
+def _flat_line(s: str) -> str:
+    return _LINE_BREAK_RE.sub(" / ", str(s or "")).strip()
+
+
 def _format_rec_text(rec: dict[str, Any]) -> str:
-    txt, rp = str(rec.get("text") or "").strip(), str(rec.get("reply_preview") or "").strip()
+    txt, rp = str(rec.get("text") or "").strip(), _flat_line(rec.get("reply_preview") or "")
     if rp and "[引用" not in txt: txt = f"[引用: {rp[:60]}] {txt}".strip()
     extras = [t for t in rec.get("media_tags", ()) if t[:3] not in txt]
     return f"{txt} {' '.join(extras)}".strip() if extras else txt
@@ -349,6 +356,8 @@ class MemoryService:
                     rendered.append((False, f"（{'、'.join(sp[:3])}{'等' if len(sp) > 3 else ''} 连续发了 {end - idx} 条表情）"))
                     prev_ts = items[end - 1]["ts"]; idx = end; continue
             cap = 180 if (cur["role"] == "assistant" and idx < n - 2) else 600
+            # Fix R1: flatten all line breaks (\r/\n/\u2028/\u2029) to " / " so user text/reply_preview cannot forge fake speaker lines!
+            txt = _flat_line(txt)
             if cur["role"] != "assistant":
                 txt = _escape_user_body(txt)
             if len(txt) > cap: txt = txt[:cap] + f"…(略{len(txt) - cap}字)"

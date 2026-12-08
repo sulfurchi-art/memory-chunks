@@ -20,7 +20,7 @@ from typing import Any
 
 from .client import MemoryChunks
 
-SERVER_INFO = {"name": "memory-chunks", "version": "0.1.2"}
+SERVER_INFO = {"name": "memory-chunks", "version": "0.1.3"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
